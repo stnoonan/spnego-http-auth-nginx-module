@@ -113,29 +113,65 @@ the user gets a 401: with basic authentication fallback enabled, the browser
 prompts for a username and password.
 
 Credential Delegation
------------------------------
+---------------------
 
-User credentials can be delegated to nginx using the `auth_gss_delegate_credentials` 
- directive. This directive will enable unconstrained delegation if the user chooses 
- to delegate their credentials. Constrained delegation (S4U2proxy) can also be enabled using the 
- `auth_gss_constrained_delegation` directive together with the `auth_gss_delegate_credentials` 
- directive. To specify the ccache file name to store the service ticket used for constrained 
- delegation, set the `auth_gss_service_ccache` directive. Otherwise, the default ccache name 
- will be used.
+User credentials can be delegated to nginx using the `auth_gss_delegate_credentials`
+directive. This directive will enable unconstrained delegation if the user chooses
+to delegate their credentials. Constrained delegation (S4U2Proxy) can also be
+enabled using the `auth_gss_constrained_delegation` directive together with the
+`auth_gss_delegate_credentials` directive. The service principal's TGT is held
+in memory (see Service Credential Cache).
 
-    auth_gss_service_ccache /tmp/krb5cc_0;
     auth_gss_delegate_credentials on;
     auth_gss_constrained_delegation on;
 
 The delegated credentials will be stored within the systems tmp directory. Once the
- request is completed, the credentials file will be destroyed. The name of the credentials 
- file will be specified within the nginx variable `$krb5_cc_name`. Usage of the variable 
- can include passing it to a fcgi program using the `fastcgi_param` directive.
+request is completed, the credentials file will be destroyed. The name of the credentials
+file will be specified within the nginx variable `$krb5_cc_name`. Usage of the variable
+can include passing it to a fcgi program using the `fastcgi_param` directive.
 
     fastcgi_param KRB5CCNAME $krb5_cc_name;
 
 Constrained delegation is currently only supported using the negotiate authentication scheme
- and has only been testing with MIT Kerberos (Use at your own risk if using Heimdal Kerberos).
+and has only been testing with MIT Kerberos (Use at your own risk if using Heimdal Kerberos).
+
+
+Service Credential Cache
+------------------------
+
+Constrained delegation needs a TGT for the HTTP service principal.  The module
+gets it with the key in the keytab and only keeps it in memory.
+
+Each nginx worker has its own TGT for each service principal.  It gets one when
+it first needs it, and a new one before the old one expires.  With typical
+ticket lifetimes (24 h) and worker counts (4–16), the extra load on the KDC is
+negligible.
+
+**Security properties.**
+
+* The module has no file for the TGT that could be read or stolen.  However, the
+  user's credential that constrained delegation produces contains a copy of the
+  TGT, because S4U2Proxy needs it.  A backend that gets this credential
+  (`$krb5_cc_name`) therefore also gets the TGT.
+* The worker's own copy disappears when it exits, e.g. after a restart or
+  reload.
+* A core dump of a worker process would contain the TGT.  nginx doesn't disable
+  core dumps by itself; that depends on `worker_rlimit_core` and the settings
+  of the system.
+
+**Minimum-rights deployment.**
+
+The HTTP keytab (default `/etc/krb5.keytab` or the path set by
+`auth_gss_keytab`) contains nginx's long-term service key.  Any process that
+can read it can impersonate the HTTP service principal indefinitely.  For
+minimum rights:
+
+* Run nginx workers and the backend application server (e.g. php-fpm,
+  uwsgi) as **different users**, and set the keytab to be readable only by
+  nginx's user or group (`chmod 0640`, `chown root:<nginx-group>`).
+* Running both as the same uid (a common default) lets the backend read the
+  keytab directly, defeating all other isolation measures.
+
 
 Basic authentication fallback
 -----------------------------
@@ -321,3 +357,6 @@ Important changes
   Clients that can't use Negotiate no longer get a password prompt, and Basic
   logins are refused.  To keep the old behaviour, set
   `auth_gss_allow_basic_fallback on;`.
+* **Breaking change**: `auth_gss_service_ccache` and `auth_gss_zone_name` have
+  been removed. The service TGT for constrained delegation is now held in
+  memory.

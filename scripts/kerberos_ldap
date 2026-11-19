@@ -83,6 +83,7 @@ echo "=== Initial setup ==="
 echo ""
 printf "Setting host FQDN to %s ... " "${TEST_HOST_FQDN}"
 echo "127.0.0.1 ${TEST_HOST_FQDN} ${TEST_HOST}" >> /etc/hosts || die
+echo "127.0.0.1 alias.${TEST_HOST_FQDN}" >> /etc/hosts || die
 if ! hostnamectl hostname "${TEST_HOST_FQDN}"; then
 	if ! echo "${TEST_HOST_FQDN}" >> /etc/hostname; then
 		echo "FAILED (but continuing anyway)"
@@ -422,9 +423,6 @@ redirect map auth_gss_map_to_local on
 redirect delegate auth_gss_delegate_credentials on
 delegate_chain constrained auth_gss_constrained_delegation off
 delegate_chain service-empty auth_gss_service_name ""
-delegate_chain ccache-shorter auth_gss_service_ccache /tmp/krb5cc
-delegate_chain ccache-longer auth_gss_service_ccache /tmp/krb5cc_nginx2
-delegate_chain ccache-last auth_gss_service_ccache /tmp/krb5cc_nginX
 EOF
 )"
 
@@ -438,7 +436,6 @@ delegation_settings()
 		auth_gss_allow_basic_fallback off;
 		auth_gss_authorized_principal $1@${KERBEROS_REALM};
 		auth_gss_format_full on;
-		auth_gss_service_ccache /tmp/krb5cc_nginx;
 		auth_gss_delegate_credentials on;
 		auth_gss_constrained_delegation on;
 EOF
@@ -503,7 +500,6 @@ server {
                 auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
 	}
 
 	location /fallback.php {
@@ -518,7 +514,6 @@ server {
                 auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
 	}
 
 	# No auth_gss_service_name or auth_gss_realm, as in the default
@@ -559,9 +554,22 @@ server {
                 auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
                 auth_gss_delegate_credentials on;
                 auth_gss_constrained_delegation on;
+	}
+
+	# Constrained delegation with another service name in the same workers
+	location = /delegate_alias {
+                auth_gss on;
+                auth_gss_realm ${KERBEROS_REALM};
+                auth_gss_keytab /etc/krb5.alias.keytab;
+                auth_gss_service_name HTTP/alias.${TEST_HOST_FQDN};
+                auth_gss_allow_basic_fallback off;
+                auth_gss_authorized_principal alice@${KERBEROS_REALM};
+                auth_gss_format_full on;
+                auth_gss_delegate_credentials on;
+                auth_gss_constrained_delegation on;
+                alias /var/www/kerberos/satisfyany;
 	}
 
 	# Channel binding directive on plain HTTP: no TLS session exists so the
@@ -811,7 +819,6 @@ $(delegation_settings bob)
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_format_full on;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
                 auth_gss_delegate_credentials on;
                 auth_gss_constrained_delegation on;
                 index /assigned_ccache_copy.php;
@@ -1188,7 +1195,6 @@ $(delegation_settings alice)
                 auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
 	}
 
 	# Basic auth usernames with a NUL byte: Kerberos only sees the part
@@ -1242,7 +1248,6 @@ $(delegation_settings alice)
                 auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
 	}
 
 	location /short_names.php {
@@ -1257,7 +1262,6 @@ $(delegation_settings alice)
                 auth_gss_format_full off;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
 	}
 
 	location /short_error.php {
@@ -1730,7 +1734,6 @@ server {
 	auth_gss_allow_basic_fallback off;
 	auth_gss_authorized_principal alice@${KERBEROS_REALM};
 	auth_gss_format_full on;
-	auth_gss_service_ccache /tmp/krb5cc_nginx;
 	auth_gss_delegate_credentials off;
 	set \$early_ccache \$krb5_cc_name;
 
@@ -2646,6 +2649,7 @@ test_basic "fallback.php" 401 401
 test_basic "fallback_service.php" 401 200
 
 printf "Restoring HTTP keytab ... "
+mv /etc/krb5.http.keytab /etc/krb5.alias.keytab || die
 mv /etc/krb5.http.keytab.save /etc/krb5.http.keytab || die
 echo "OK"
 
@@ -2903,6 +2907,8 @@ else
 fi
 test_basic "fallback.php" 401 200
 test_path "fallback.php" 401 200
+# A keytab path that starts with FILE:
+test_path "fallback_default.php" 401 200
 test_path "noauth.php" 200 200
 test_path "auth.php" 401 403
 test_path "delegate.php" 401 403
@@ -2978,6 +2984,11 @@ test_ldapwhoami "alice"
 
 
 echo ""
+printf "Limiting the lifetime of the service TGT ... "
+kadmin.local -q "modprinc -maxlife \"5 seconds\" HTTP/${TEST_HOST_FQDN}" > /dev/null || die
+echo "OK"
+# The old workers release their service credentials when they exit.
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 printf "Reloading nginx and waiting for old workers to exit ... "
 WORKERS_OLD="$(pgrep -P "$(cat /run/nginx.pid)")"
 [ -n "${WORKERS_OLD}" ] || die
@@ -2999,13 +3010,33 @@ done
 pgrep -P "$(cat /run/nginx.pid)" > /dev/null || die
 echo "OK"
 
-# Force the next constrained delegation request to obtain new server credentials.
-printf "Removing service ccache ... "
-[ -f /tmp/krb5cc_nginx ] && rm /tmp/krb5cc_nginx || die
-echo "OK"
-ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
+# The new workers have no service TGT yet, so the next constrained delegation
+# request obtains one, and the one after that replaces the expired TGT.
+DEFAULT_CCACHE="/tmp/krb5cc_$(id -u www-data)"
+rm -f "${DEFAULT_CCACHE}"
 test_path "delegate.php" 401 200
 test_ldapwhoami "alice"
+printf "Waiting for the service TGT to expire ... "
+sleep 6
+echo "OK"
+test_path "delegate.php" 401 200
+test_ldapwhoami "alice"
+printf "Restoring the lifetime of the service TGT ... "
+kadmin.local -q "modprinc -maxlife \"1 day\" HTTP/${TEST_HOST_FQDN}" > /dev/null || die
+echo "OK"
+printf "Checking that the service TGT is not in the default ccache ... "
+if [ ! -e "${DEFAULT_CCACHE}" ]; then
+	echo "OK"
+else
+	EX=1
+	echo "FAILED"
+fi
+# The TGT of another service principal must not get in the way of the first one.
+(
+	TEST_HOST_FQDN="alias.${TEST_HOST_FQDN}"
+	test_path "delegate_alias" 401 200
+	exit "${EX}"
+) || EX=1
 
 printf "Checking error.log for worker exits after reload ... "
 # Allow the master to log a worker exit after curl sees a closed connection.
