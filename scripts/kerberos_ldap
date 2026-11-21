@@ -372,6 +372,8 @@ kadmin.local -q "modprinc +ok_to_auth_as_delegate HTTP/${TEST_HOST_FQDN}" > /dev
 kadmin.local -q "ktadd -k /etc/krb5.http.keytab HTTP/${TEST_HOST_FQDN}" > /dev/null || die
 chown root:www-data /etc/krb5.http.keytab || die
 chmod 0640 /etc/krb5.http.keytab || die
+# The same keys under another path, for locations whose settings must differ
+cp -p /etc/krb5.http.keytab /etc/krb5.http.keytab.copy || die
 echo "OK"
 
 
@@ -417,8 +419,6 @@ redirect realm-longer auth_gss_realm ${KERBEROS_REALM}.OTHER
 redirect realm-case auth_gss_realm ${DOMAIN}
 redirect service auth_gss_service_name HTTP/other.${TEST_HOST_FQDN}
 redirect service-empty auth_gss_service_name ""
-redirect format auth_gss_format_full off
-redirect map auth_gss_map_to_local on
 redirect delegate auth_gss_delegate_credentials on
 delegate_chain constrained auth_gss_constrained_delegation off
 delegate_chain service-empty auth_gss_service_name ""
@@ -437,7 +437,6 @@ delegation_settings()
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback off;
 		auth_gss_authorized_principal $1@${KERBEROS_REALM};
-		auth_gss_format_full on;
 		auth_gss_service_ccache /tmp/krb5cc_nginx;
 		auth_gss_delegate_credentials on;
 		auth_gss_constrained_delegation on;
@@ -500,7 +499,6 @@ server {
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal alice@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
@@ -515,7 +513,6 @@ server {
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
                 auth_gss_authorized_principal bob@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
@@ -530,7 +527,6 @@ server {
                 auth_gss_keytab FILE:/etc/krb5.http.keytab;
                 auth_gss_allow_basic_fallback on;
                 auth_gss_authorized_principal bob@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -543,7 +539,19 @@ server {
                 auth_gss_service_name HTTP;
                 auth_gss_allow_basic_fallback on;
                 auth_gss_authorized_principal bob@${KERBEROS_REALM};
-                auth_gss_format_full on;
+                fastcgi_param HTTP_AUTHORIZATION "";
+	}
+
+	location /fallback_force.php {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-fpm.sock;
+                auth_gss on;
+                auth_gss_realm ${KERBEROS_REALM};
+                auth_gss_force_realm on;
+                auth_gss_keytab /etc/krb5.http.keytab;
+                auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+                auth_gss_allow_basic_fallback on;
+                auth_gss_authorized_principal bob@${KERBEROS_REALM};
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -556,7 +564,6 @@ server {
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal alice@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
@@ -575,7 +582,6 @@ server {
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal alice@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 auth_gss_channel_binding server-end-point;
 	}
@@ -787,7 +793,6 @@ $(delegation_settings bob)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full on;
                 index /header_same_length.php;
 	}
 
@@ -800,7 +805,6 @@ $(delegation_settings bob)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full on;
 	}
 
 	location /assigned_ccache_redirect/ {
@@ -810,7 +814,6 @@ $(delegation_settings bob)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full on;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
                 auth_gss_delegate_credentials on;
                 auth_gss_constrained_delegation on;
@@ -828,7 +831,6 @@ $(delegation_settings bob)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$ccache_copy;
 	}
@@ -840,7 +842,6 @@ $(delegation_settings bob)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full on;
                 index /assigned_ccache_kept;
 	}
 
@@ -851,7 +852,6 @@ $(delegation_settings bob)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full on;
                 proxy_set_header Authorization "";
                 proxy_set_header X-Ccache \$krb5_cc_name;
                 proxy_set_header X-Copied-Ccache "before:\$ccache_copy";
@@ -866,7 +866,6 @@ $(delegation_settings bob)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full on;
                 auth_request /assigned_ccache_auth_ok;
                 auth_request_set \$krb5_cc_name \$destination_ccache;
                 proxy_set_header Authorization "";
@@ -912,7 +911,6 @@ $(delegation_settings alice)
 		auth_gss_allow_basic_fallback on;
 		auth_gss_authorized_principal bob@${KERBEROS_REALM};
 		auth_gss_authorized_principal alice@${KERBEROS_REALM};
-		auth_gss_format_full on;
 		auth_gss_delegate_credentials on;
 		index /delegate_copy_ok/check;
 		location /delegate_copy_ok/header/ {
@@ -954,12 +952,11 @@ $(delegation_settings alice)
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback on;
 		auth_gss_authorized_principal bob@${KERBEROS_REALM};
-		auth_gss_format_full on;
 		recursive_error_pages on;
 		index /challenge_reuse/static;
 
 		location = /challenge_reuse/static {
-			auth_gss_format_full off;
+			auth_gss_keytab /etc/krb5.http.keytab.copy;
 			satisfy any;
 			allow all;
 			alias /var/www/kerberos/satisfyany;
@@ -1021,7 +1018,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 proxy_set_header Authorization "";
                 proxy_set_header X-Ccache \$krb5_cc_name;
                 proxy_set_header X-Copied-Ccache "before:\$ccache_copy";
@@ -1043,40 +1039,37 @@ $(delegation_settings alice)
                 proxy_pass http://127.0.0.1:8082/ccache_check;
 	}
 
-	location /short_back.php {
+	location /changed_back.php {
 		include snippets/fastcgi-php.conf;
 		fastcgi_pass unix:/run/php/php-fpm.sock;
                 auth_gss on;
                 auth_gss_realm ${KERBEROS_REALM};
-                auth_gss_keytab /etc/krb5.http.keytab;
+                auth_gss_keytab /etc/krb5.http.keytab.copy;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full off;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 error_page 401 = /auth.php;
 	}
 
-	location /short_back_basic.php {
+	location /changed_back_basic.php {
 		include snippets/fastcgi-php.conf;
 		fastcgi_pass unix:/run/php/php-fpm.sock;
                 auth_gss on;
                 auth_gss_realm ${KERBEROS_REALM};
-                auth_gss_keytab /etc/krb5.http.keytab;
+                auth_gss_keytab /etc/krb5.http.keytab.copy;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full off;
                 error_page 401 = /auth.php;
 	}
 
-	location /short_back_keep.php {
+	location /changed_back_keep.php {
 		include snippets/fastcgi-php.conf;
 		fastcgi_pass unix:/run/php/php-fpm.sock;
                 auth_gss on;
                 auth_gss_realm ${KERBEROS_REALM};
-                auth_gss_keytab /etc/krb5.http.keytab;
+                auth_gss_keytab /etc/krb5.http.keytab.copy;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_format_full off;
                 error_page 401 /auth.php;
 	}
 
@@ -1089,7 +1082,6 @@ $(delegation_settings alice)
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal alice@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1102,7 +1094,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1115,7 +1106,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1129,7 +1119,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1142,7 +1131,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 		fastcgi_param KRB5CCNAME \$krb5_cc_name;
 	}
@@ -1157,7 +1145,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1170,7 +1157,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1185,7 +1171,6 @@ $(delegation_settings alice)
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal_regex ^alice@${KERBEROS_REALM}\$;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
@@ -1201,20 +1186,7 @@ $(delegation_settings alice)
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback on;
-		auth_gss_format_full on;
 		auth_gss_authorized_principal_regex "^.*/admin@${KERBEROS_REALM}\$";
-		fastcgi_param HTTP_AUTHORIZATION "";
-	}
-
-	location /nul_regex_short.php {
-		include snippets/fastcgi-php.conf;
-		fastcgi_pass unix:/run/php/php-fpm.sock;
-		auth_gss on;
-		auth_gss_realm ${KERBEROS_REALM};
-		auth_gss_keytab /etc/krb5.http.keytab;
-		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
-		auth_gss_allow_basic_fallback on;
-		auth_gss_authorized_principal_regex "/admin\$";
 		fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1226,7 +1198,6 @@ $(delegation_settings alice)
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback on;
-		auth_gss_format_full on;
 		try_files /no-such-file /nul_regex.php;
 	}
 
@@ -1239,13 +1210,12 @@ $(delegation_settings alice)
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal_regex ^bob@${KERBEROS_REALM}\$;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
 	}
 
-	location /short_names.php {
+	location /changed_error.php {
 		include snippets/fastcgi-php.conf;
 		fastcgi_pass unix:/run/php/php-fpm.sock;
                 auth_gss on;
@@ -1253,22 +1223,6 @@ $(delegation_settings alice)
                 auth_gss_keytab /etc/krb5.http.keytab;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
-                auth_gss_authorized_principal alice;
-                auth_gss_format_full off;
-                fastcgi_param HTTP_AUTHORIZATION "";
-                fastcgi_param KRB5CCNAME \$krb5_cc_name;
-                auth_gss_service_ccache /tmp/krb5cc_nginx;
-	}
-
-	location /short_error.php {
-		include snippets/fastcgi-php.conf;
-		fastcgi_pass unix:/run/php/php-fpm.sock;
-                auth_gss on;
-                auth_gss_realm ${KERBEROS_REALM};
-                auth_gss_keytab /etc/krb5.http.keytab;
-                auth_gss_service_name HTTP/${TEST_HOST_FQDN};
-                auth_gss_allow_basic_fallback off;
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 error_page 401 /noauth.php;
 	}
@@ -1280,10 +1234,9 @@ $(delegation_settings alice)
                 allow all;
                 auth_gss on;
                 auth_gss_realm ${KERBEROS_REALM};
-                auth_gss_keytab /etc/krb5.http.keytab;
+                auth_gss_keytab /etc/krb5.http.keytab.copy;
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback on;
-                auth_gss_format_full off;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1296,7 +1249,6 @@ $(delegation_settings alice)
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal bob@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
@@ -1321,7 +1273,6 @@ $(delegation_settings alice)
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_authorized_principal alice@${KERBEROS_REALM};
-		auth_gss_format_full on;
 		index /auth.php;
 
 		location /redirect/challenge_chain/ {
@@ -1329,13 +1280,13 @@ $(delegation_settings alice)
 			index /redirect/challenge_chain/first;
 
 			location = /redirect/challenge_chain/first {
-				auth_gss_format_full off;
+				auth_gss_keytab /etc/krb5.http.keytab.copy;
 				auth_gss_allow_basic_fallback on;
 				error_page 401 /redirect/challenge_chain/second;
 			}
 
 			location = /redirect/challenge_chain/second {
-				auth_gss_format_full off;
+				auth_gss_keytab /etc/krb5.http.keytab.copy;
 				auth_gss_allow_basic_fallback on;
 				error_page 401 = /auth.php;
 			}
@@ -1349,16 +1300,9 @@ $(delegation_settings alice)
 			index /regex_refused.php;
 		}
 
-		location /redirect/short-names/ {
-			auth_gss_format_full off;
-			auth_gss_authorized_principal alice;
-			index /short_names.php;
-		}
-
-		location /redirect/short-error/ {
-			auth_gss_format_full off;
-			auth_gss_authorized_principal alice;
-			index /short_error.php;
+		location /redirect/changed-error/ {
+			auth_gss_keytab /etc/krb5.http.keytab.copy;
+			index /changed_error.php;
 		}
 
 		location /redirect/satisfy-user/ {
@@ -1396,16 +1340,16 @@ $(delegation_settings alice)
 			index /nobasic.php;
 		}
 
-		location /redirect/short-back/ {
-			index /short_back.php;
+		location /redirect/changed-back/ {
+			index /changed_back.php;
 		}
 
-		location /redirect/short-back-basic/ {
-			index /short_back_basic.php;
+		location /redirect/changed-back-basic/ {
+			index /changed_back_basic.php;
 		}
 
-		location /redirect/short-back-keep/ {
-			index /short_back_keep.php;
+		location /redirect/changed-back-keep/ {
+			index /changed_back_keep.php;
 		}
 
 		location /redirect/response-status/ {
@@ -1448,15 +1392,14 @@ $(delegation_settings alice)
 		location /redirect/basic-different/ {
 			auth_gss_allow_basic_fallback on;
 			auth_gss_authorized_principal bob@${KERBEROS_REALM};
-			auth_gss_map_to_local on;
+			auth_gss_keytab /etc/krb5.http.keytab.copy;
 			index /fallback.php;
 		}
 		location /redirect/different/ {
 			auth_gss_force_realm on;
 		}
 		location /redirect/different-basic/ {
-			auth_gss_format_full off;
-			auth_gss_authorized_principal alice;
+			auth_gss_keytab /etc/krb5.http.keytab.copy;
 			index /fallback.php;
 		}
 		location /redirect/public-index/ {
@@ -1613,7 +1556,6 @@ $(redirect_settings_locations redirect)
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback off;
 		auth_gss_authorized_principal alice@${KERBEROS_REALM};
-		auth_gss_format_full on;
 		include fastcgi_params;
 		fastcgi_param SCRIPT_FILENAME /var/www/kerberos/noauth.php;
 		fastcgi_pass unix:/run/php/php-fpm.sock;
@@ -1677,7 +1619,6 @@ server {
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal alice@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 auth_gss_channel_binding server-end-point;
 	}
@@ -1693,7 +1634,6 @@ server {
                 auth_gss_service_name HTTP/${TEST_HOST_FQDN};
                 auth_gss_allow_basic_fallback off;
                 auth_gss_authorized_principal alice@${KERBEROS_REALM};
-                auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
                 auth_gss_channel_binding exporter;
 	}
@@ -1704,7 +1644,6 @@ server {
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback off;
-		auth_gss_format_full on;
 		index /cbinding_sep.php;
 	}
 }
@@ -1729,7 +1668,6 @@ server {
 	auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 	auth_gss_allow_basic_fallback off;
 	auth_gss_authorized_principal alice@${KERBEROS_REALM};
-	auth_gss_format_full on;
 	auth_gss_service_ccache /tmp/krb5cc_nginx;
 	auth_gss_delegate_credentials off;
 	set \$early_ccache \$krb5_cc_name;
@@ -1898,22 +1836,6 @@ fi
 echo "OK"
 
 
-printf "Writing short_names.php ... "
-if ! cat <<'EOF' > /var/www/kerberos/short_names.php
-<?php
-	if (!isset($_SERVER["REMOTE_USER"]) || $_SERVER["REMOTE_USER"] !== "alice") {
-		http_response_code(500);
-		echo("Unexpected REMOTE_USER");
-		exit();
-	}
-	echo("Authenticated as " . $_SERVER["REMOTE_USER"]);
-?>
-EOF
-then
-	die
-fi
-echo "OK"
-
 printf "Writing satisfy_no_user.php ... "
 if ! cat <<'EOF' > /var/www/kerberos/satisfy_no_user.php
 <?php
@@ -1992,13 +1914,13 @@ EOF
 then
 	die
 fi
-for p in header_same_length header_clear_then short_back short_back_basic short_back_keep delegate_chain_refused; do
+for p in header_same_length header_clear_then changed_back changed_back_basic changed_back_keep delegate_chain_refused; do
 	cp /var/www/kerberos/must_not_run.php "/var/www/kerberos/${p}.php" || die
 done
-for p in header_clear header_wrong header_wrong_then header_bogus short_error; do
+for p in header_clear header_wrong header_wrong_then header_bogus changed_error; do
 	cp /var/www/kerberos/noauth.php "/var/www/kerberos/${p}.php" || die
 done
-for p in regex_ok regex_refused nul_regex nul_regex_short; do
+for p in regex_ok regex_refused nul_regex; do
 	cp /var/www/kerberos/auth.php "/var/www/kerberos/${p}.php" || die
 done
 for p in assigned_ccache_copy deny_copy_no_ccache; do
@@ -2007,6 +1929,7 @@ done
 cp /var/www/kerberos/fallback.php /var/www/kerberos/nobasic.php || die
 cp /var/www/kerberos/fallback.php /var/www/kerberos/fallback_default.php || die
 cp /var/www/kerberos/fallback.php /var/www/kerberos/fallback_service.php || die
+cp /var/www/kerberos/fallback.php /var/www/kerberos/fallback_force.php || die
 cp /var/www/kerberos/delegate.php /var/www/kerberos/delegate_assigned_before.php || die
 cp /var/www/kerberos/delegate.php /var/www/kerberos/public_delegate.php || die
 cp /var/www/kerberos/delegate.php /var/www/kerberos/public_sub_delegate.php || die
@@ -2857,21 +2780,32 @@ test_path "redirect/regex-ok/" 401 200
 test_path "redirect/regex-refused/" 401 403
 test_basic_raw "nul_regex.php" "bob:${KRB_BOB_PW}" 403
 test_basic_raw "nul_regex.php" "bob\\000/admin@${KERBEROS_REALM}:${KRB_BOB_PW}" 401
-test_basic_raw "nul_regex_short.php" "bob:${KRB_BOB_PW}" 403
-test_basic_raw "nul_regex_short.php" "bob\\000/admin:${KRB_BOB_PW}" 401
-test_basic_raw "nul_regex_short.php" "bob@${KERBEROS_REALM}\\000/admin:${KRB_BOB_PW}" 401
+test_basic_raw "nul_regex.php" "bob\\000/admin:${KRB_BOB_PW}" 401
+test_basic_raw "nul_regex.php" "bob@${KERBEROS_REALM}\\000/admin:${KRB_BOB_PW}" 401
 test_basic_raw "nul_entry/" "bob:${KRB_BOB_PW}" 403
 test_basic_raw "nul_entry/" "bob\\000/admin@${KERBEROS_REALM}:${KRB_BOB_PW}" 401
 test_basic_raw "fallback.php" "bob:${KRB_BOB_PW}" 200
 test_basic_raw "fallback.php" "bob:${KRB_BOB_PW}\\000x" 401
+# $remote_user is the full name of the authenticated principal, however the
+# user typed it. Kerberos reads "b\ob" as bob.
+for t in "fallback.php bob" "fallback.php bob@${KERBEROS_REALM}" \
+	'fallback.php b\\ob' "fallback_force.php bob@WRONG.REALM"; do
+	test_basic_raw "${t%% *}" "${t#* }:${KRB_BOB_PW}" 200
+	printf "curl %s, basic auth username=" "${t%% *}"
+	if grep -Fx "Authenticated as bob@${KERBEROS_REALM}" "${CURL_OUTPUT}" > /dev/null; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
+	fi
+done
 test_path "redirect/satisfy-user/" 401 200
-test_redirect_token "redirect/short-names/"
-test_redirect_token "redirect/short-error/" 401 absent
-test_path "redirect/short-back/" 401 200
-test_redirect_token "redirect/short-back/"
-test_path "redirect/short-back-basic/" 401 200
-test_redirect_token "redirect/short-back-basic/"
-test_redirect_challenge "redirect/short-back-keep/" "Negotiate"
+test_redirect_token "redirect/changed-error/" 401 absent
+test_path "redirect/changed-back/" 401 200
+test_redirect_token "redirect/changed-back/"
+test_path "redirect/changed-back-basic/" 401 200
+test_redirect_token "redirect/changed-back-basic/"
+test_redirect_challenge "redirect/changed-back-keep/" "Negotiate"
 test_redirect_token "redirect/response-status/?status=401" 401 absent 'X-Test-Status: 401'
 test_redirect_token "redirect/response-status/?status=403" 403 absent 'X-Test-Status: 403'
 

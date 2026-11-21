@@ -200,21 +200,17 @@ typedef struct ngx_http_auth_spnego_loc_conf_s {
     char *service_principal;          /* fully-qualified service principal */
     ngx_str_t shm_zone_name;          /* shared memory zone for cross-worker mutex */
     ngx_shm_zone_t *shm_zone;          /* shared memory zone handle */
-    ngx_flag_t fqun;                  /* include @realm in $remote_user */
     ngx_flag_t force_realm;           /* strip/replace principal's realm */
     ngx_flag_t allow_basic;           /* allow Basic auth fallback */
     ngx_array_t *auth_princs;         /* authorized principals */
 #if (NGX_PCRE)
     ngx_array_t *auth_princs_regex;   /* regexes matching authorized principals */
 #endif
-    ngx_flag_t map_to_local;          /* map principal to local name via gss_localname() */
     ngx_flag_t delegate_credentials;  /* enable credential delegation */
     ngx_flag_t constrained_delegation; /* use S4U2Proxy constrained delegation */
     ngx_uint_t channel_binding;       /* NGX_HTTP_AUTH_SPNEGO_CB_* */
 } ngx_http_auth_spnego_loc_conf_t;
 
-static void ngx_http_auth_spnego_strip_realm(ngx_http_request_t *,
-                                             ngx_http_auth_spnego_loc_conf_t *);
 static bool ngx_http_auth_spnego_same_authorization(ngx_http_request_t *,
                                                     ngx_http_auth_spnego_ctx_t *);
 static bool ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *,
@@ -265,10 +261,6 @@ static ngx_command_t ngx_http_auth_spnego_commands[] = {
      ngx_conf_set_str_slot, NGX_HTTP_LOC_CONF_OFFSET,
      offsetof(ngx_http_auth_spnego_loc_conf_t, srvcname), NULL},
 
-    {ngx_string("auth_gss_format_full"), SPNEGO_NGX_CONF_FLAGS,
-     ngx_conf_set_flag_slot, NGX_HTTP_LOC_CONF_OFFSET,
-     offsetof(ngx_http_auth_spnego_loc_conf_t, fqun), NULL},
-
     {ngx_string("auth_gss_force_realm"), SPNEGO_NGX_CONF_FLAGS,
      ngx_conf_set_flag_slot, NGX_HTTP_LOC_CONF_OFFSET,
      offsetof(ngx_http_auth_spnego_loc_conf_t, force_realm), NULL},
@@ -287,10 +279,6 @@ static ngx_command_t ngx_http_auth_spnego_commands[] = {
      NGX_HTTP_LOC_CONF_OFFSET,
      offsetof(ngx_http_auth_spnego_loc_conf_t, auth_princs_regex), NULL},
 #endif
-    {ngx_string("auth_gss_map_to_local"), SPNEGO_NGX_CONF_FLAGS,
-     ngx_conf_set_flag_slot, NGX_HTTP_LOC_CONF_OFFSET,
-     offsetof(ngx_http_auth_spnego_loc_conf_t, map_to_local), NULL},
-
     {ngx_string("auth_gss_delegate_credentials"), SPNEGO_NGX_CONF_FLAGS,
      ngx_conf_set_flag_slot, NGX_HTTP_LOC_CONF_OFFSET,
      offsetof(ngx_http_auth_spnego_loc_conf_t, delegate_credentials), NULL},
@@ -398,14 +386,12 @@ static void *ngx_http_auth_spnego_create_loc_conf(ngx_conf_t *cf) {
     }
 
     conf->protect = NGX_CONF_UNSET;
-    conf->fqun = NGX_CONF_UNSET;
     conf->force_realm = NGX_CONF_UNSET;
     conf->allow_basic = NGX_CONF_UNSET;
     conf->auth_princs = NGX_CONF_UNSET_PTR;
 #if (NGX_PCRE)
     conf->auth_princs_regex = NGX_CONF_UNSET_PTR;
 #endif
-    conf->map_to_local = NGX_CONF_UNSET;
     conf->delegate_credentials = NGX_CONF_UNSET;
     conf->constrained_delegation = NGX_CONF_UNSET;
     conf->channel_binding = NGX_CONF_UNSET_UINT;
@@ -485,7 +471,6 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
 
     ngx_conf_merge_str_value(conf->srvcname, prev->srvcname, "");
 
-    ngx_conf_merge_off_value(conf->fqun, prev->fqun, 0);
     ngx_conf_merge_off_value(conf->force_realm, prev->force_realm, 0);
     ngx_conf_merge_off_value(conf->allow_basic, prev->allow_basic, 0);
 
@@ -583,8 +568,6 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                              NGX_CONF_UNSET_PTR);
 #endif
 
-    ngx_conf_merge_off_value(conf->map_to_local, prev->map_to_local, 0);
-
     ngx_conf_merge_off_value(conf->delegate_credentials,
                              prev->delegate_credentials, 0);
     ngx_conf_merge_off_value(conf->constrained_delegation,
@@ -614,8 +597,6 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                        conf->service_ccache.data, conf->service_ccache.data);
     ngx_conf_log_error(NGX_LOG_DEBUG, cf, 0, "auth_spnego: srvcname@0x%p = %s",
                        conf->srvcname.data, conf->srvcname.data);
-    ngx_conf_log_error(NGX_LOG_DEBUG, cf, 0, "auth_spnego: fqun = %i",
-                       conf->fqun);
     ngx_conf_log_error(NGX_LOG_DEBUG, cf, 0, "auth_spnego: allow_basic = %i",
                        conf->allow_basic);
     ngx_conf_log_error(NGX_LOG_DEBUG, cf, 0, "auth_spnego: force_realm = %i",
@@ -643,9 +624,6 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
         }
     }
 #endif
-
-    ngx_conf_log_error(NGX_LOG_DEBUG, cf, 0, "auth_spnego: map_to_local = %i",
-                       conf->map_to_local);
 
     ngx_conf_log_error(NGX_LOG_DEBUG, cf, 0,
                        "auth_spnego: delegate_credentials = %i",
@@ -1803,7 +1781,6 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
                 spnego_error(NGX_ERROR);
             }
             ngx_snprintf(user.data, user.len, "%V%Z", &r->headers_in.user);
-            ngx_http_auth_spnego_strip_realm(r, alcf);
         } else if (alcf->force_realm) {
             ngx_str_t short_user;
 
@@ -1822,26 +1799,6 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
                              &alcf->realm);
             else
                 ngx_snprintf(user.data, user.len, "%V%Z", &short_user);
-            /*
-             * Rewrite $remote_user with the forced realm.
-             * If the forced realm is shorter than the
-             * specified realm, we can reuse the original
-             * buffer.
-             */
-            if (r->headers_in.user.len >= user.len - 1)
-                r->headers_in.user.len = user.len - 1;
-            else {
-                new_user.len = user.len - 1;
-                new_user.data = ngx_palloc(r->pool, new_user.len);
-                if (new_user.data == NULL) {
-                    spnego_log_error("Not enough memory");
-                    spnego_error(NGX_ERROR);
-                }
-                r->headers_in.user.data = new_user.data;
-                r->headers_in.user.len = new_user.len;
-            }
-            ngx_memcpy(r->headers_in.user.data, user.data,
-                       r->headers_in.user.len);
         } else {
             user.data = ngx_palloc(r->pool, user.len);
             if (user.data == NULL) {
@@ -1939,24 +1896,16 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
     }
 
     krb5_free_cred_contents(kcontext, &creds);
-    /* Append Kerberos realm to $remote_user if not already present. */
-    if (alcf->fqun &&
-        !ngx_http_auth_spnego_realm_from_str(r->headers_in.user, NULL)) {
-        const char *realm_at = strrchr(name, '@');
-        const char *krb5realm = (realm_at && realm_at[1]) ? realm_at + 1 : NULL;
-        if (krb5realm) {
-            new_user.len = r->headers_in.user.len + 1 + ngx_strlen(krb5realm);
-            new_user.data = ngx_palloc(r->pool, new_user.len);
-            if (new_user.data == NULL) {
-                spnego_log_error("Not enough memory");
-                spnego_error(NGX_ERROR);
-            }
-            ngx_snprintf(new_user.data, new_user.len, "%V@%s",
-                         &r->headers_in.user, krb5realm);
-            r->headers_in.user.data = new_user.data;
-            r->headers_in.user.len = new_user.len;
-        }
+
+    /* Use the principal that was authenticated, not the name as typed. */
+    new_user.len = ngx_strlen(name);
+    new_user.data = ngx_pnalloc(r->pool, new_user.len);
+    if (new_user.data == NULL) {
+        spnego_log_error("Not enough memory");
+        spnego_error(NGX_ERROR);
     }
+    ngx_memcpy(new_user.data, name, new_user.len);
+    r->headers_in.user = new_user;
 
     spnego_debug1("Setting $remote_user to %V", &r->headers_in.user);
     if (ngx_http_auth_spnego_set_bogus_authorization(r) != NGX_OK)
@@ -1981,27 +1930,6 @@ end:
     krb5_free_context(kcontext);
 
     return ret;
-}
-
-/*
- * Conditionally strip the configured realm suffix from $remote_user.
- */
-static void
-ngx_http_auth_spnego_strip_realm(ngx_http_request_t *r,
-                                  ngx_http_auth_spnego_loc_conf_t *alcf)
-{
-    u_char *realm;
-    size_t rlen;
-
-    if (alcf->fqun || !alcf->realm.len || !alcf->realm.data)
-        return;
-
-    realm = ngx_http_auth_spnego_realm_from_str(r->headers_in.user, &rlen);
-    if (realm == NULL || rlen != alcf->realm.len)
-        return;
-
-    if (ngx_strncmp(realm, alcf->realm.data, alcf->realm.len) == 0)
-        r->headers_in.user.len -= alcf->realm.len + 1;
 }
 
 /*
@@ -2577,20 +2505,6 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
         spnego_error(NGX_ERROR);
     }
 
-    if (output_token.length && alcf->map_to_local) {
-        /* Apply local rules to map Kerberos Principals to short names */
-        gss_OID_desc krb5_mech = *gss_mech_krb5;
-        gss_release_buffer(&minor_status, &output_token);
-        output_token = (gss_buffer_desc)GSS_C_EMPTY_BUFFER;
-        major_status = gss_localname(&minor_status, client_name, &krb5_mech,
-                                     &output_token);
-        if (GSS_ERROR(major_status)) {
-            spnego_log_error("%s", get_gss_error(r->pool, major_status, minor_status,
-                                                 "gss_localname() failed"));
-            spnego_error(NGX_DECLINED);
-        }
-    }
-
     if (output_token.length) {
         char *username = ngx_pnalloc(r->pool, output_token.length + 1);
         if (username == NULL) {
@@ -2607,7 +2521,6 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
 
         r->headers_in.user.data = (u_char *)username;
         r->headers_in.user.len = output_token.length;
-        ngx_http_auth_spnego_strip_realm(r, alcf);
 
         /* needed for ngx_http_variable_remote_user */
         if (ngx_http_auth_spnego_set_bogus_authorization(r) != NGX_OK) {
@@ -2664,13 +2577,12 @@ ngx_http_auth_spnego_same_string(ngx_str_t *a, ngx_str_t *b) {
 /*
  * Given the location of the saved login a and the destination b, reusing
  * the login requires the same values for every setting the login path reads:
- * 1. The same username handling (realm formatting and local name mapping).
- * 2. The same authentication requirements (realm, keytab, service principal,
+ * 1. The same authentication requirements (realm, keytab, service principal,
  *    and channel binding).
- * 3. The same credential delegation settings, including the service
+ * 2. The same credential delegation settings, including the service
  *    credential cache path when constrained delegation is enabled.
- * 4. Basic allowed at b when the saved login was a Basic login.
- * 5. The same auth_gss_force_realm when the saved login was a Basic login.
+ * 3. Basic allowed at b when the saved login was a Basic login.
+ * 4. The same auth_gss_force_realm when the saved login was a Basic login.
  *
  * Different settings get b's normal challenge instead of a check of the
  * bogus basic auth header.
@@ -2680,9 +2592,7 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
                                ngx_http_auth_spnego_loc_conf_t *b) {
     ngx_http_auth_spnego_loc_conf_t *a = ctx->alcf;
 
-    if (a->fqun                      != b->fqun
-        || a->map_to_local           != b->map_to_local
-        || !ngx_http_auth_spnego_same_string(&a->realm, &b->realm)
+    if (!ngx_http_auth_spnego_same_string(&a->realm, &b->realm)
         || !ngx_http_auth_spnego_same_string(&a->keytab, &b->keytab)
         || a->channel_binding        != b->channel_binding
         || a->delegate_credentials   != b->delegate_credentials
