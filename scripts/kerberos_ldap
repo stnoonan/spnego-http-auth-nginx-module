@@ -1480,6 +1480,18 @@ server {
 	}
 }
 
+server {
+	listen 127.0.0.1:8084;
+	server_name _;
+
+	location = /service_name_empty {
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_allow_basic_fallback on;
+		alias /var/www/kerberos/satisfyany;
+	}
+}
 EOF
 then
 	die
@@ -1745,10 +1757,11 @@ test_path()
 	SUBURL="$1"
 	EXPECT1="$2"
 	EXPECT2="$3"
+	URL="http://${TEST_HOST_FQDN}:${4:-8080}/${SUBURL}"
 
 	printf "curl %s, no negotiate: http status (expect %s)=" "${SUBURL}" "${EXPECT1}"
 	rm -f "${CURL_OUTPUT}"
-	CODE="$($CURL_NONEGOTIATE -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || true
+	CODE="$($CURL_NONEGOTIATE -w "%{http_code}" "${URL}")" || true
 	printf "%s ... " "${CODE}"
 	if [ "$CODE" = "${EXPECT1}" ]; then
 		echo "OK"
@@ -1764,7 +1777,7 @@ test_path()
 
 	printf "curl %s, negotiate: http status (expect %s)=" "${SUBURL}" "${EXPECT2}"
 	rm -f "${CURL_OUTPUT}"
-	CODE="$($CURL_NEGOTIATE -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || true
+	CODE="$($CURL_NEGOTIATE -w "%{http_code}" "${URL}")" || true
 	printf "%s ... " "${CODE}"
 	if [ "$CODE" = "${EXPECT2}" ]; then
 		echo "OK"
@@ -2163,6 +2176,7 @@ test_path "delegate.php" 401 200
 test_ldapwhoami "alice"
 test_path "satisfyany" 401 200
 test_negotiate_token "satisfyany"
+test_path "service_name_empty" 401 200 8084
 test_path "redirect/" 401 200
 printf "curl redirect/, authenticated username="
 if grep -Fx "Authenticated as alice@${KERBEROS_REALM}" "${CURL_OUTPUT}" > /dev/null; then
