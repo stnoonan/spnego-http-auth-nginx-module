@@ -95,3 +95,27 @@ jobs:
       - name: Run test script
         run: |
           sudo bash "${{ github.workspace }}/scripts/kerberos_ldap"
+
+      - name: Check static module header-filter order
+        if: ${{ !cancelled() }}
+        run: |
+          # Static (--add-module) builds must register the module after
+          # ngx_http_header_filter_module (via HTTP_AUX_FILTER), otherwise
+          # ngx_http_header_filter overwrites ngx_http_top_header_filter and
+          # silently drops mutual-auth WWW-Authenticate: Negotiate reply tokens.
+          bdir="$(mktemp -d)"
+          trap 'rm -rf "$bdir"' EXIT
+          cd /usr/share/nginx/src
+          . ./conf_flags
+          ./configure                                                         \
+            "${NGX_CONF_FLAGS[@]}"                                            \
+            --add-module="${{ github.workspace }}"                            \
+            --builddir="$bdir"
+          awk '
+            /&ngx_http_header_filter_module,/ { hdr = NR }
+            /&ngx_http_auth_spnego_module,/   { spnego = NR }
+            END {
+              print "ngx_modules[]: header_filter=" hdr ", auth_spnego=" spnego
+              exit !(hdr > 0 && spnego > hdr)
+            }
+          ' "$bdir/ngx_modules.c"
