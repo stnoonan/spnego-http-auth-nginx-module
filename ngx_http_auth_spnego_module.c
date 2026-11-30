@@ -418,6 +418,28 @@ static ngx_int_t ngx_http_auth_spnego_create_shm_zone(ngx_conf_t *cf,
     return NGX_OK;
 }
 
+/* Find an unescaped host separator '/' and realm separator '@' in svc. */
+static void
+ngx_http_auth_spnego_scan_service_name(ngx_str_t svc,
+                                       bool *has_slash, bool *has_at) {
+    size_t i;
+
+    *has_slash = false;
+    *has_at = false;
+
+    for (i = 0; i < svc.len; i++) {
+        if (svc.data[i] == '\\' && i + 1 < svc.len) {
+            i++;
+            continue;
+        }
+        if (svc.data[i] == '/' && !*has_at) {
+            *has_slash = true;
+        } else if (svc.data[i] == '@') {
+            *has_at = true;
+        }
+    }
+}
+
 static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                                                  void *child) {
     ngx_http_auth_spnego_loc_conf_t *prev = parent;
@@ -506,14 +528,23 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                 ->srv_conf[ngx_http_core_module.ctx_index];
         ngx_str_t host = cscf->server_name;
         ngx_str_t svc = conf->srvcname;
-        bool has_slash;
+        bool has_slash, has_at;
         size_t len;
 
         if (!svc.len) {
             ngx_str_set(&svc, "HTTP");
         }
 
-        has_slash = ngx_strchr(svc.data, '/') != NULL;
+        ngx_http_auth_spnego_scan_service_name(svc, &has_slash, &has_at);
+
+        if (!has_slash && has_at) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "auth_spnego: auth_gss_service_name \"%V\" "
+                               "specifies a realm without a hostname. Set "
+                               "auth_gss_service_name to a full "
+                               "service/hostname@REALM principal", &svc);
+            return NGX_CONF_ERROR;
+        }
 
         if (!has_slash && host.len == 0) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
@@ -531,18 +562,18 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
 
         len = svc.len
               + (has_slash ? 0 : 1 + host.len)
-              + (conf->realm.len ? conf->realm.len + 2 : 1);
+              + (!has_at && conf->realm.len ? conf->realm.len + 2 : 1);
         conf->service_principal = ngx_palloc(cf->pool, len);
         if (conf->service_principal == NULL)
             return NGX_CONF_ERROR;
 
-        if (has_slash && conf->realm.len)
+        if (has_slash && !has_at && conf->realm.len)
             ngx_snprintf((u_char *)conf->service_principal, len,
                          "%V@%V%Z", &svc, &conf->realm);
         else if (has_slash)
             ngx_snprintf((u_char *)conf->service_principal, len,
                          "%V%Z", &svc);
-        else if (conf->realm.len)
+        else if (!has_at && conf->realm.len)
             ngx_snprintf((u_char *)conf->service_principal, len,
                          "%V/%V@%V%Z", &svc, &host, &conf->realm);
         else
