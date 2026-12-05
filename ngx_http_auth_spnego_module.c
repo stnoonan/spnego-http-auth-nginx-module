@@ -418,10 +418,91 @@ static ngx_int_t ngx_http_auth_spnego_create_shm_zone(ngx_conf_t *cf,
     return NGX_OK;
 }
 
+/*
+ * Determine whether a server block's first server_name is a single
+ * concrete hostname (such as "www.example.com") suitable for building a
+ * Kerberos service principal (such as "HTTP/www.example.com"). The module
+ * needs a real hostname when auth_gss_service_name specifies only a
+ * service (such as "HTTP"), or when auth_gss_service_name is omitted and
+ * Basic authentication fallback is enabled.
+ *
+ * Any first server_name that does not identify a single host is rejected.
+ * Nginx keeps the first server_name in two places (a primary name and the
+ * first entry of its server-name list) and normalizes them differently,
+ * so both must be checked:
+ *
+ *   (1) Regular expressions (starting with "~"): these match a pattern of
+ *       names rather than one host. Nginx keeps the leading "~" only in
+ *       the primary name, not in the server-name list.
+ *   (2) Missing or empty names (an omitted server_name or ""): no
+ *       hostname was configured.
+ *   (3) Leading-dot wildcards (such as ".example.com"): these match a
+ *       domain and its subdomains. Nginx strips the leading "." from the
+ *       primary name and keeps it only in the server-name list.
+ *   (4) Asterisk wildcards (such as "*.example.com" or "www.example.*"):
+ *       these match multiple hosts rather than a single hostname.
+ *   (5) The catch-all "_": a placeholder commonly used for default
+ *       servers rather than a real hostname.
+ */
+static bool
+ngx_http_auth_spnego_server_name_is_hostname(
+    ngx_http_core_srv_conf_t *cscf) {
+    ngx_http_server_name_t *names = cscf->server_names.elts;
+    ngx_str_t name = names[0].name;
+
+    if (cscf->server_name.len && cscf->server_name.data[0] == '~')
+        return false;
+    if (!name.len)
+        return false;
+    if (name.data[0] == '.')
+        return false;
+    if (ngx_strlchr(name.data, name.data + name.len, '*') != NULL)
+        return false;
+    if (name.len == 1 && name.data[0] == '_')
+        return false;
+
+    return true;
+}
+
+/*
+ * Check whether a configuration block explicitly declares any directive
+ * that can trigger or change a startup warning: auth_gss,
+ * auth_gss_service_name, auth_gss_allow_basic_fallback, or
+ * auth_gss_constrained_delegation.
+ *
+ * During startup, nginx merges every location block with its enclosing
+ * block, copying down any settings the child did not specify. Without
+ * this check, a single misconfiguration at a parent level would repeat
+ * the same warning for every child location that merely inherited it.
+ * Restricting warnings to blocks that set one of these directives
+ * themselves avoids duplicate noise while still warning whenever a
+ * block introduces or alters a problematic combination.
+ *
+ * This must be checked before merging with the parent configuration:
+ * once merged, inherited values are indistinguishable from values
+ * written directly in the block.
+ */
+static bool
+ngx_http_auth_spnego_sets_warning_directive(
+    ngx_http_auth_spnego_loc_conf_t *conf) {
+    if (conf->protect != NGX_CONF_UNSET)
+        return true;
+    if (conf->srvcname.data != NULL)
+        return true;
+    if (conf->allow_basic != NGX_CONF_UNSET)
+        return true;
+
+    return conf->constrained_delegation != NGX_CONF_UNSET;
+}
+
 static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                                                  void *child) {
     ngx_http_auth_spnego_loc_conf_t *prev = parent;
     ngx_http_auth_spnego_loc_conf_t *conf = child;
+    ngx_str_t host = ngx_null_string;
+    bool has_host = false;
+    bool short_service_name = false;
+    bool check_warnings = ngx_http_auth_spnego_sets_warning_directive(conf);
 
     /* "off" by default */
     ngx_conf_merge_off_value(conf->protect, prev->protect, 0);
@@ -500,46 +581,46 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
         return NGX_CONF_ERROR;
     }
 
-    if (conf->protect && (conf->srvcname.len || conf->allow_basic)) {
+    if (conf->protect) {
         ngx_http_core_srv_conf_t *cscf =
             ((ngx_http_conf_ctx_t *)cf->ctx)
                 ->srv_conf[ngx_http_core_module.ctx_index];
-        ngx_str_t host = cscf->server_name;
+
+        host = cscf->server_name;
+        has_host = ngx_http_auth_spnego_server_name_is_hostname(cscf);
+
+        /* The http block's own settings are never merged, so they are never
+         * tested for warnings. A server that takes all of its auth_gss
+         * options from the http block sets none itself, so every server's
+         * settings are tested. */
+        if (conf == cscf->ctx->loc_conf[ngx_http_auth_spnego_module.ctx_index])
+            check_warnings = true;
+    }
+
+    if (conf->protect
+        && (conf->srvcname.len || (conf->allow_basic && has_host))) {
         ngx_str_t svc = conf->srvcname;
-        bool has_slash;
+        bool add_host;
         size_t len;
 
         if (!svc.len) {
             ngx_str_set(&svc, "HTTP");
         }
 
-        has_slash = ngx_strchr(svc.data, '/') != NULL;
-
-        if (!has_slash && host.len == 0) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "auth_spnego: no server_name configured; set "
-                               "auth_gss_service_name to a full "
-                               "service/hostname principal");
-            return NGX_CONF_ERROR;
-        } else if (!has_slash && host.data[0] == '*') {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "auth_spnego: server_name \"%V\" is a "
-                               "wildcard; set auth_gss_service_name to a "
-                               "full service/hostname principal", &host);
-            return NGX_CONF_ERROR;
-        }
+        short_service_name = ngx_strchr(svc.data, '/') == NULL;
+        add_host = has_host && short_service_name;
 
         len = svc.len
-              + (has_slash ? 0 : 1 + host.len)
+              + (add_host ? 1 + host.len : 0)
               + (conf->realm.len ? conf->realm.len + 2 : 1);
         conf->service_principal = ngx_palloc(cf->pool, len);
         if (conf->service_principal == NULL)
             return NGX_CONF_ERROR;
 
-        if (has_slash && conf->realm.len)
+        if (!add_host && conf->realm.len)
             ngx_snprintf((u_char *)conf->service_principal, len,
                          "%V@%V%Z", &svc, &conf->realm);
-        else if (has_slash)
+        else if (!add_host)
             ngx_snprintf((u_char *)conf->service_principal, len,
                          "%V%Z", &svc);
         else if (conf->realm.len)
@@ -564,6 +645,26 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                              prev->delegate_credentials, 0);
     ngx_conf_merge_off_value(conf->constrained_delegation,
                              prev->constrained_delegation, 0);
+
+    /* If the configuration asks us to do something unreasonable, produce a
+     * warning. */
+    if (conf->protect && check_warnings) {
+        if (!has_host && short_service_name) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "auth_spnego: auth_gss_service_name \"%V\" and "
+                               "first server_name do not supply a "
+                               "service/hostname principal. Set "
+                               "auth_gss_service_name to a full "
+                               "service/hostname principal.", &conf->srvcname);
+        } else if (conf->constrained_delegation
+                   && conf->service_principal == NULL) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "auth_spnego: auth_gss_constrained_delegation "
+                               "on needs auth_gss_service_name set to a full "
+                               "service/hostname principal");
+        }
+    }
+
     ngx_conf_merge_uint_value(conf->channel_binding,
                               prev->channel_binding,
                               NGX_HTTP_AUTH_SPNEGO_CB_OFF);
@@ -1332,23 +1433,27 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    code = krb5_parse_name(kcontext, alcf->service_principal, &server);
+    /* Checking a password doesn't need a service principal, so it's fine if
+     * the server_name gave us none. */
+    if (alcf->service_principal != NULL) {
+        code = krb5_parse_name(kcontext, alcf->service_principal, &server);
 
-    if (code) {
-        spnego_log_error("Kerberos error:  Unable to parse service name");
-        spnego_log_krb5_error(kcontext, code);
-        spnego_error(NGX_ERROR);
+        if (code) {
+            spnego_log_error("Kerberos error:  Unable to parse service name");
+            spnego_log_krb5_error(kcontext, code);
+            spnego_error(NGX_ERROR);
+        }
+
+        code = krb5_unparse_name(kcontext, server, &name);
+        if (code) {
+            spnego_log_error("Kerberos error: Cannot unparse servicename");
+            spnego_log_krb5_error(kcontext, code);
+            spnego_error(NGX_ERROR);
+        }
+
+        free(name);
+        name = NULL;
     }
-
-    code = krb5_unparse_name(kcontext, server, &name);
-    if (code) {
-        spnego_log_error("Kerberos error: Cannot unparse servicename");
-        spnego_log_krb5_error(kcontext, code);
-        spnego_error(NGX_ERROR);
-    }
-
-    free(name);
-    name = NULL;
 
     realm = ngx_http_auth_spnego_realm_from_str(r->headers_in.user, &realm_len);
     user.len = r->headers_in.user.len + 1;
