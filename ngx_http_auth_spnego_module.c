@@ -935,7 +935,7 @@ ngx_http_auth_spnego_add_www_authenticate(ngx_http_request_t *r,
 
     h->hash = hash;
 #if defined(nginx_version) && nginx_version >= 1023000
-    h->next = NULL;
+    h->next = r->headers_out.www_authenticate;
 #endif
     h->key.len = sizeof("WWW-Authenticate") - 1;
     h->key.data = (u_char *)"WWW-Authenticate";
@@ -2307,6 +2307,25 @@ ngx_http_auth_spnego_clear_challenge(ngx_http_request_t *r,
 }
 
 
+/* On satisfy all, finalize directly to bypass core auth_delay (not a
+ * credential failure). On satisfy any, return NGX_HTTP_UNAUTHORIZED so
+ * other access modules such as allow and auth_basic still decide. */
+static ngx_int_t
+ngx_http_auth_spnego_unauthorized_by_satisfy(ngx_http_request_t *r,
+                                             ngx_http_auth_spnego_ctx_t *ctx) {
+    ngx_http_core_loc_conf_t *clcf =
+        ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (clcf->satisfy == NGX_HTTP_SATISFY_ANY) {
+        return (ctx->ret = NGX_HTTP_UNAUTHORIZED);
+    }
+
+    ctx->ret = NGX_DONE;
+    ngx_http_finalize_request(r, NGX_HTTP_UNAUTHORIZED);
+    return NGX_DONE;
+}
+
+
 /* Changed settings cannot authenticate the saved login's bogus header.
  * Keep the login for a later accepting location, but suppress its username
  * and reply token here. Negotiate challenges bypass nginx's auth_delay,
@@ -2332,9 +2351,7 @@ ngx_http_auth_spnego_challenge_again(ngx_http_request_t *r,
     if (alcf->allow_basic) {
         return (ctx->ret = NGX_HTTP_UNAUTHORIZED);
     }
-    ctx->ret = NGX_DONE;
-    ngx_http_finalize_request(r, NGX_HTTP_UNAUTHORIZED);
-    return NGX_DONE;
+    return ngx_http_auth_spnego_unauthorized_by_satisfy(r, ctx);
 }
 
 
@@ -2459,10 +2476,7 @@ ngx_http_auth_spnego_gss_handler(ngx_http_request_t *r,
             spnego_debug0("Error setting headers");
             return (ctx->ret = NGX_HTTP_INTERNAL_SERVER_ERROR);
         }
-        /* finalize directly to bypass core auth_delay (not a credential failure) */
-        ctx->ret = NGX_DONE;
-        ngx_http_finalize_request(r, NGX_HTTP_UNAUTHORIZED);
-        return NGX_DONE;
+        return ngx_http_auth_spnego_unauthorized_by_satisfy(r, ctx);
     }
 
     if (ngx_http_auth_spnego_save_and_authorize(r, ctx, alcf) != NGX_OK) {
@@ -2495,10 +2509,7 @@ ngx_http_auth_spnego_negotiate(ngx_http_request_t *r,
             spnego_debug0("Error setting headers");
             ctx->ret = NGX_HTTP_INTERNAL_SERVER_ERROR;
         } else {
-            /* finalize directly to bypass core auth_delay (not a credential failure) */
-            ctx->ret = NGX_DONE;
-            ngx_http_finalize_request(r, NGX_HTTP_UNAUTHORIZED);
-            return NGX_DONE;
+            return ngx_http_auth_spnego_unauthorized_by_satisfy(r, ctx);
         }
         break;
     case NGX_OK:
