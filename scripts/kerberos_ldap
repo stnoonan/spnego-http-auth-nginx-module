@@ -1408,6 +1408,64 @@ $(delegation_settings bob)
 
 }
 
+server {
+	listen 127.0.0.1:8085;
+	root /var/www/kerberos;
+	auth_gss on;
+	auth_gss_realm ${KERBEROS_REALM};
+	auth_gss_keytab /etc/krb5.http.keytab;
+
+	location = /delegation_service_unset {
+		auth_gss_delegate_credentials on;
+		auth_gss_constrained_delegation on;
+		alias /var/www/kerberos/satisfyany;
+	}
+}
+
+server {
+	listen 127.0.0.1:8086;
+	server_name *.${DOMAIN};
+	root /var/www/kerberos;
+	auth_gss on;
+	auth_gss_realm ${KERBEROS_REALM};
+	auth_gss_keytab /etc/krb5.http.keytab;
+
+	location = /full_service_name {
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		alias /var/www/kerberos/satisfyany;
+	}
+}
+
+server {
+	listen 127.0.0.1:8087;
+	server_name .${DOMAIN};
+	auth_gss_realm ${KERBEROS_REALM};
+	auth_gss_keytab /etc/krb5.http.keytab;
+
+	location = /satisfyany {
+		auth_gss on;
+		alias /var/www/kerberos/satisfyany;
+	}
+
+	location /bare_service_name/ {
+		auth_gss on;
+		auth_gss_service_name HTTP;
+
+		location = /bare_service_name/inherited {
+			alias /var/www/kerberos/satisfyany;
+		}
+	}
+}
+
+server {
+	listen 127.0.0.1:8087;
+	server_name _;
+	auth_gss on;
+	auth_gss_realm ${KERBEROS_REALM};
+	auth_gss_allow_basic_fallback off;
+	auth_gss_service_name HTTP;
+}
+
 # HTTPS server for channel binding tests.
 server {
 	listen ${HTTPS_PORT} ssl;
@@ -1776,6 +1834,28 @@ sed 's/^\techo(\$who);$/\tif ($who !== "dn:uid=alice,cn=gss-spnego,cn=auth") {\n
 grep -q 'dn:uid=alice,cn=gss-spnego,cn=auth' /var/www/kerberos/sub_delegate.php || die
 echo "OK"
 
+printf "Checking nginx startup warnings ... "
+if ! NGINX_TEST_OUTPUT="$(nginx -t 2>&1)"; then
+	printf '%s\n' "${NGINX_TEST_OUTPUT}"
+	die
+fi
+PRINCIPAL_WARNING='do not supply a service/hostname principal. Set auth_gss_service_name to a full service/hostname principal.'
+EXPECTED_WARNINGS="$(cat <<EOF
+auth_spnego: auth_gss_constrained_delegation on needs auth_gss_service_name set to a full service/hostname principal
+auth_spnego: auth_gss_constrained_delegation on needs auth_gss_service_name set to a full service/hostname principal
+auth_spnego: auth_gss_service_name "HTTP" and first server_name ${PRINCIPAL_WARNING}
+auth_spnego: auth_gss_service_name "HTTP" and first server_name ${PRINCIPAL_WARNING}
+EOF
+)"
+NGINX_WARNINGS="$(printf '%s\n' "${NGINX_TEST_OUTPUT}" |
+	sed -n 's/^.*\[warn\] [0-9][0-9]*#[0-9][0-9]*: auth_spnego: /auth_spnego: /p' |
+	sed 's/ in .*:[0-9][0-9]*$//' | sort)"
+if [ "${NGINX_WARNINGS}" != "$(printf '%s\n' "${EXPECTED_WARNINGS}" | sort)" ]; then
+	printf '\nExpected:\n%s\nActual:\n%s\n' "${EXPECTED_WARNINGS}" "${NGINX_TEST_OUTPUT}"
+	die
+fi
+echo "OK"
+
 # For example, if php-fpm was already running when libsasl2-modules-gssapi-mit
 # was installed, it won't pick up the new GSSAPI capabilities until it has been
 # restarted...so let's restart all services that might use SASL/GSSAPI in our
@@ -1870,10 +1950,11 @@ test_basic()
 	SUBURL="$1"
 	EXPECT1="$2"
 	EXPECT2="$3"
+	URL="http://${TEST_HOST_FQDN}:${4:-8080}/${SUBURL}"
 
 	printf "curl %s, incorrect basic auth: http status (expect %s)=" "${SUBURL}" "${EXPECT1}"
 	rm -f "${CURL_OUTPUT}"
-	CODE="$($CURL_NONEGOTIATE -u "bob:InVaLiD" -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || true
+	CODE="$($CURL_NONEGOTIATE -u "bob:InVaLiD" -w "%{http_code}" "${URL}")" || true
 	printf "%s ... " "${CODE}"
 	if [ "$CODE" = "${EXPECT1}" ]; then
 		echo "OK"
@@ -1889,7 +1970,7 @@ test_basic()
 
 	printf "curl %s, basic auth: http status (expect %s)=" "${SUBURL}" "${EXPECT2}"
 	rm -f "${CURL_OUTPUT}"
-	CODE="$($CURL_NONEGOTIATE -u "bob:${KRB_BOB_PW}" -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || true
+	CODE="$($CURL_NONEGOTIATE -u "bob:${KRB_BOB_PW}" -w "%{http_code}" "${URL}")" || true
 	printf "%s ... " "${CODE}"
 	if [ "$CODE" = "${EXPECT2}" ]; then
 		echo "OK"
@@ -2430,6 +2511,13 @@ test_path "fallback.php" 401 200
 test_path "noauth.php" 200 200
 test_path "auth.php" 401 403
 test_path "delegate.php" 401 403
+test_path "satisfyany" 401 200 8085
+test_basic "satisfyany" 401 200 8085
+test_path "delegation_service_unset" 401 200 8085
+test_path "satisfyany" 401 200 8086
+test_path "full_service_name" 401 200 8086
+test_path "satisfyany" 401 200 8087
+test_path "bare_service_name/inherited" 401 500 8087
 
 
 echo ""
