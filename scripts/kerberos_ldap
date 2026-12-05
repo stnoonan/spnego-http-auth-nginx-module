@@ -570,6 +570,26 @@ $(delegation_settings alice)
                 index /public_sub_delegate.php;
 	}
 
+	# auth_gss_service_name that already includes @REALM must preserve its
+	# explicit realm rather than appending or substituting auth_gss_realm.
+	location = /service_name_with_realm {
+		auth_gss on;
+		auth_gss_realm OTHER.REALM;
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN}@${KERBEROS_REALM};
+		auth_gss_allow_basic_fallback off;
+		alias /var/www/kerberos/satisfyany;
+	}
+
+	location = /service_name_with_realm_basic {
+		auth_gss on;
+		auth_gss_realm OTHER.REALM;
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN}@${KERBEROS_REALM};
+		auth_gss_allow_basic_fallback on;
+		alias /var/www/kerberos/satisfyany;
+	}
+
 	# A public SSI subrequest keeps credentials after the parent refuses the login.
 	location /delegate_sub_refused/ {
 $(delegation_settings alice)
@@ -2003,6 +2023,49 @@ if spnego_reply_tokens AAAA || spnego_reply_tokens oQA; then
 	die
 fi
 
+# --fail-with-body makes curl exit 22 on 4xx/5xx responses; accept 22 only
+# when expecting an error status, and fail on transport/truncation errors.
+curl_status_ok()
+{
+	CODE="$1"
+	RC="$2"
+	EXPECT="$3"
+
+	if [ "$CODE" != "${EXPECT}" ]; then
+		return 1
+	fi
+	if [ "$RC" -eq 0 ]; then
+		return 0
+	fi
+	[ "$RC" -eq 22 ] && [ "${EXPECT}" -ge 400 ]
+}
+
+
+test_local_basic()
+{
+	SUBURL="$1"
+	LOCAL_USER="$2"
+	LOCAL_PASS="$3"
+	EXPECT="$4"
+
+	printf "curl %s, basic auth (%s): http status (expect %s)=" "${SUBURL}" "${LOCAL_USER}" "${EXPECT}"
+	rm -f "${CURL_OUTPUT}"
+	RC=0
+	CODE="$($CURL_NONEGOTIATE -u "${LOCAL_USER}:${LOCAL_PASS}" -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || RC=$?
+	printf "%s ... " "${CODE}"
+	if curl_status_ok "$CODE" "$RC" "${EXPECT}"; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED (curl exit ${RC})"
+		if [ -e "${CURL_OUTPUT}" ]; then
+			echo "HTTP body:"
+			cat "${CURL_OUTPUT}"
+			echo ""
+		fi
+	fi
+}
+
 test_redirect_token()
 {
 	SUBURL="$1"
@@ -2159,6 +2222,9 @@ test_basic "fallback.php" 401 200
 test_path "fallback.php" 401 403
 test_path "noauth.php" 200 200
 test_path "auth.php" 401 200
+test_path "service_name_with_realm" 401 200
+test_local_basic "service_name_with_realm_basic" "bob@${KERBEROS_REALM}" "InVaLiD" 401
+test_local_basic "service_name_with_realm_basic" "bob@${KERBEROS_REALM}" "${KRB_BOB_PW}" 200
 test_path "delegate.php" 401 200
 test_ldapwhoami "alice"
 test_path "satisfyany" 401 200
