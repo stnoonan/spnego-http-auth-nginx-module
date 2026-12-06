@@ -892,9 +892,28 @@ static ngx_int_t
 ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
 {
     ngx_http_auth_spnego_ctx_t *ctx;
+    ngx_http_auth_spnego_loc_conf_t *alcf;
     ngx_str_t value;
+    ngx_uint_t redirected;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_auth_spnego_module);
+    redirected = (ctx != NULL && ctx->redirected);
+
+    /*
+     * When a request is redirected to a location with auth_gss off, the
+     * saved login is lost. Look it up here so the Negotiate reply is still
+     * sent.
+     */
+    if (ctx == NULL                /* No context yet?             */
+        && r == r->main            /* Is this the main request?   */
+        && r->internal             /* Was the request redirected? */
+        && !r->filter_finalize) {  /* Did every filter succeed?   */
+        alcf = ngx_http_get_module_loc_conf(r, ngx_http_auth_spnego_module);
+        if (alcf->protect == 0) {
+            ctx = ngx_http_auth_spnego_get_ctx(r);
+            redirected = (ctx != NULL);
+        }
+    }
 
     if (ctx == NULL || ctx->ret != NGX_OK || ctx->token_out_b64.len == 0) {
         return ngx_http_next_header_filter(r);
@@ -902,7 +921,7 @@ ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
 
     /* After a redirect, 401 and 403 describe the destination's challenge or
      * refusal, so they do not carry the saved login's reply token. */
-    if (ctx->redirected) {
+    if (redirected) {
         if (r->headers_out.status    == NGX_HTTP_UNAUTHORIZED
             || r->headers_out.status == NGX_HTTP_FORBIDDEN) {
             return ngx_http_next_header_filter(r);
