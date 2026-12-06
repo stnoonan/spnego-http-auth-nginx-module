@@ -822,6 +822,22 @@ $(delegation_settings alice)
 			fastcgi_param KRB5CCNAME \$saved_ccache;
 			fastcgi_pass unix:/run/php/php-fpm.sock;
 		}
+
+		location /delegate_copy_ok/realm/ {
+			index /delegate_copy_ok/realm/check;
+		}
+
+		location = /delegate_copy_ok/realm/check {
+			auth_gss_force_realm on;
+			set \$saved_ccache \$krb5_cc_name;
+			satisfy any;
+			allow all;
+			include fastcgi_params;
+			fastcgi_param SCRIPT_FILENAME /var/www/kerberos/delegate.php;
+			fastcgi_param HTTP_AUTHORIZATION "";
+			fastcgi_param KRB5CCNAME \$saved_ccache;
+			fastcgi_pass unix:/run/php/php-fpm.sock;
+		}
 	}
 
 	location /challenge_reuse/ {
@@ -1136,6 +1152,21 @@ $(delegation_settings alice)
                 auth_gss_authorized_principal bob@${KERBEROS_REALM};
                 auth_gss_format_full on;
                 fastcgi_param HTTP_AUTHORIZATION "";
+	}
+
+	location /http-split/ {
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback on;
+		index /http-split/index.html;
+
+		location = /http-split/index.html {
+			auth_gss_force_realm on;
+			alias /var/www/kerberos/satisfyany;
+			add_header X-Test-Location /http-split/index.html always;
+		}
 	}
 
 	location /redirect/ {
@@ -2050,11 +2081,18 @@ test_redirect_challenge()
 {
 	SUBURL="$1"
 	TMPHEADERS="$(mktemp)"
-	printf "curl %s, negotiate: 401 with %s challenge=" "${SUBURL}" "$2"
+	printf "curl %s, %s: 401 with %s challenge=" "${SUBURL}" "${3:-negotiate}" "$2"
 	CURL_RC=0
-	CODE="$($CURL_NEGOTIATE -D "${TMPHEADERS}" -w "%{http_code}" \
-		"http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || CURL_RC=$?
+	if [ "${3:-}" = "basic auth" ]; then
+		CODE="$($CURL_NONEGOTIATE -u "bob:${KRB_BOB_PW}" -D "${TMPHEADERS}" \
+			-w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || CURL_RC=$?
+	else
+		CODE="$($CURL_NEGOTIATE -D "${TMPHEADERS}" -w "%{http_code}" \
+			"http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || CURL_RC=$?
+	fi
 	if curl_transfer_ok "${CURL_RC}" && [ "${CODE}" = 401 ] \
+		&& { [ -z "${4:-}" ] || last_response_headers "${TMPHEADERS}" \
+			| grep -Fqxi "$4"; } \
 		&& awk -v expected="$2" -v realm="${KERBEROS_REALM}" '
 		/^HTTP\// { found = 0; extra = 0 }
 		{ line = tolower($0)
@@ -2178,7 +2216,16 @@ test_basic "redirect/basic/refused/" 401 403
 test_basic "redirect/basic/recover/" 401 200
 test_basic "redirect/basic/refused-back/" 401 200
 test_basic "redirect/basic-different/" 401 401
-test_redirect_challenge "redirect/different/" "Negotiate"
+test_path "redirect/different/" 401 200
+test_path "http-split/" 401 200
+printf "curl http-split/, static index body="
+if grep -Fxq "OK" "${CURL_OUTPUT}"; then
+	echo "OK"
+else
+	EX=1
+	echo "FAILED"
+fi
+test_redirect_challenge "http-split/" "Basic" "basic auth" "X-Test-Location: /http-split/index.html"
 test_redirect_challenge "redirect/different-basic/" "Basic"
 test_path "redirect/denied/" 401 403
 test_redirect_token "redirect/denied/" 403 absent
@@ -2207,6 +2254,8 @@ test_basic "delegate_copy_ok/header/" 401 200
 (
 	CURL_NEGOTIATE="${CURL_NEGOTIATE} --delegation always"
 	test_path "delegate_copy_ok/" 401 200
+	test_ldapwhoami "alice"
+	test_path "delegate_copy_ok/realm/" 401 200
 	test_ldapwhoami "alice"
 	exit "${EX}"
 ) || EX=1
