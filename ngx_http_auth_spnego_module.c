@@ -1998,7 +1998,8 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
     }
     spnego_debug1("Use keytab %s", alcf->keytab_path);
 
-    if (alcf->service_principal) {
+    if (alcf->service_principal
+        && (alcf->srvcname.len || alcf->constrained_delegation)) {
         service.length = ngx_strlen(alcf->service_principal);
         service.value = alcf->service_principal;
 
@@ -2250,13 +2251,28 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
         }
     }
 
-    if (a->service_principal == b->service_principal) {
+    const char *a_sp = a->service_principal;
+    const char *b_sp = b->service_principal;
+
+    /* Negotiate only pins a service principal when srvcname or
+     * constrained_delegation is set; compare the effective principal
+     * so an unpinned Negotiate login is never reused in a pinned location. */
+    if (ctx->token.len != 0) {
+        if (!a->srvcname.len && !a->constrained_delegation) {
+            a_sp = NULL;
+        }
+        if (!b->srvcname.len && !b->constrained_delegation) {
+            b_sp = NULL;
+        }
+    }
+
+    if (a_sp == b_sp) {
         return true;
     }
-    if (a->service_principal == NULL || b->service_principal == NULL) {
+    if (a_sp == NULL || b_sp == NULL) {
         return false;
     }
-    if (ngx_strcmp(a->service_principal, b->service_principal) != 0) {
+    if (ngx_strcmp(a_sp, b_sp) != 0) {
         return false;
     }
     return true;
