@@ -2213,6 +2213,7 @@ ngx_http_auth_spnego_same_string(ngx_str_t *a, ngx_str_t *b) {
  * 3. The same credential delegation settings, including the service
  *    credential cache path when constrained delegation is enabled.
  * 4. Basic allowed at b when the saved login was a Basic login.
+ * 5. The same auth_gss_force_realm when the saved login was a Basic login.
  *
  * Different settings get b's normal challenge instead of a check of the
  * bogus basic auth header.
@@ -2223,7 +2224,6 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
     ngx_http_auth_spnego_loc_conf_t *a = ctx->alcf;
 
     if (a->fqun                      != b->fqun
-        || a->force_realm            != b->force_realm
         || a->map_to_local           != b->map_to_local
         || !ngx_http_auth_spnego_same_string(&a->realm, &b->realm)
         || !ngx_http_auth_spnego_same_string(&a->keytab, &b->keytab)
@@ -2235,6 +2235,11 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
 
     /* An empty token marks a Basic login, which needs Basic allowed at b. */
     if (ctx->token.len == 0 && !b->allow_basic) {
+        return false;
+    }
+
+    /* A Basic login's user name depends on auth_gss_force_realm. */
+    if (ctx->token.len == 0 && a->force_realm != b->force_realm) {
         return false;
     }
 
