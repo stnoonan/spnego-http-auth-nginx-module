@@ -1740,6 +1740,40 @@ echo ""
 echo "=== Setup complete, start tests ==="
 echo ""
 
+# Use a separate nginx configuration so every server has auth_gss off.
+KRB5_TEST_DIR="$(mktemp -d)" || die
+printf '[libdefaults]\n  default_realm\n' > "${KRB5_TEST_DIR}/krb5.conf" || die
+cat <<EOF > "${KRB5_TEST_DIR}/nginx.conf" || die
+include /etc/nginx/modules-enabled/*.conf;
+pid "${KRB5_TEST_DIR}/nginx.pid";
+error_log stderr;
+events {}
+http {
+	access_log off;
+	client_body_temp_path "${KRB5_TEST_DIR}/body";
+	proxy_temp_path "${KRB5_TEST_DIR}/proxy";
+	fastcgi_temp_path "${KRB5_TEST_DIR}/fastcgi";
+	uwsgi_temp_path "${KRB5_TEST_DIR}/uwsgi";
+	scgi_temp_path "${KRB5_TEST_DIR}/scgi";
+	server {
+		listen 127.0.0.1:8085;
+		auth_gss off;
+	}
+}
+EOF
+printf "nginx -t with auth_gss off and malformed krb5.conf ... "
+if KRB5_CONFIG=/etc/krb5.conf nginx -t -c "${KRB5_TEST_DIR}/nginx.conf" \
+	> "${KRB5_TEST_DIR}/nginx-test.log" 2>&1 &&
+	KRB5_CONFIG="${KRB5_TEST_DIR}/krb5.conf" nginx -t -c "${KRB5_TEST_DIR}/nginx.conf" \
+	> "${KRB5_TEST_DIR}/nginx-test.log" 2>&1; then
+	echo "OK"
+else
+	EX=1
+	echo "FAILED"
+	cat "${KRB5_TEST_DIR}/nginx-test.log"
+fi
+rm -r -- "${KRB5_TEST_DIR}"
+
 test_path()
 {
 	SUBURL="$1"
