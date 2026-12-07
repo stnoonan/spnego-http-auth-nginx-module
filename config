@@ -78,8 +78,15 @@ ngx_feature_test="gss_store_cred_into(NULL, GSS_C_NO_CREDENTIAL, GSS_C_INITIATE,
 . auto/feature
 ngx_found_gss_store_cred_into=$ngx_found
 
-ngx_module_type=HTTP
+# HTTP_AUX_FILTER puts this module after ngx_http_header_filter_module in a
+# static build, so that filter does not replace ngx_http_top_header_filter
+# and drop the mutual-auth Negotiate token. Naming only this module in
+# ngx_module_order keeps a dynamic build appended at the end of the module
+# list. The HTTP_AUX_FILTER default would insert it before
+# ngx_http_copy_filter_module instead.
+ngx_module_type=HTTP_AUX_FILTER
 ngx_module_name=ngx_http_auth_spnego_module
+ngx_module_order=ngx_http_auth_spnego_module
 ngx_module_incs="$GSSAPI_INCS"
 ngx_module_srcs="$ngx_addon_dir/ngx_http_auth_spnego_module.c"
 ngx_module_libs="$GSSAPI_LIBS"
