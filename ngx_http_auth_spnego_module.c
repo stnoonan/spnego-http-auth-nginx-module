@@ -104,6 +104,7 @@ static ngx_int_t ngx_http_auth_spnego_handler(ngx_http_request_t *);
 static void *ngx_http_auth_spnego_create_loc_conf(ngx_conf_t *);
 static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *, void *, void *);
 static ngx_int_t ngx_http_auth_spnego_init(ngx_conf_t *);
+static u_char *ngx_http_auth_spnego_realm_from_str(ngx_str_t, size_t *);
 
 #if (NGX_PCRE)
 static char *ngx_conf_set_regex_array_slot(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -500,7 +501,11 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
         return NGX_CONF_ERROR;
     }
 
-    if (conf->protect && (conf->srvcname.len || conf->allow_basic)) {
+    /* An explicit realm makes the configured service name complete. */
+    if (conf->protect
+        && ngx_http_auth_spnego_realm_from_str(conf->srvcname, NULL)) {
+        conf->service_principal = (char *)conf->srvcname.data;
+    } else if (conf->protect && (conf->srvcname.len || conf->allow_basic)) {
         ngx_http_core_srv_conf_t *cscf =
             ((ngx_http_conf_ctx_t *)cf->ctx)
                 ->srv_conf[ngx_http_core_module.ctx_index];

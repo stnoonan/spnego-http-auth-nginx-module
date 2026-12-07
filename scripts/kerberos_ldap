@@ -598,6 +598,14 @@ $(delegation_settings alice)
 		}
 	}
 
+	location = /service_name_with_realm {
+		auth_gss on;
+		auth_gss_realm OTHER.REALM;
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN}@${KERBEROS_REALM};
+		alias /var/www/kerberos/satisfyany;
+	}
+
 	location /delegate_clear_public/ {
 $(delegation_settings alice)
 		index /delegate_clear_public/check;
@@ -2190,6 +2198,8 @@ else
 	echo "FAILED"
 fi
 test_basic "fallback.php" 401 200
+test_path "service_name_with_realm" 401 200
+test_basic "service_name_with_realm" 401 200
 test_path "fallback.php" 401 403
 test_path "noauth.php" 200 200
 test_path "auth.php" 401 200
