@@ -80,8 +80,13 @@ typedef long _off_t;
 #define spnego_log_krb5_error(context, code)                                   \
     {                                                                          \
         const char *___kerror = krb5_get_error_message(context, code);         \
-        spnego_debug2("Kerberos error: %d, %s", code, ___kerror);              \
-        krb5_free_error_message(context, ___kerror);                           \
+        /* Heimdal returns NULL when out of memory. %s can't print NULL. */    \
+        if (___kerror != NULL) {                                               \
+            spnego_debug2("Kerberos error: %d, %s", code, ___kerror);          \
+            krb5_free_error_message(context, ___kerror);                       \
+        } else {                                                               \
+            spnego_debug1("Kerberos error: %d", code);                         \
+        }                                                                      \
     }
 #define spnego_error(code)                                                     \
     ret = code;                                                                \
@@ -124,11 +129,17 @@ static const char *get_gss_error(ngx_pool_t *p, OM_uint32 error_status, char *pr
     char buf[1024];
     size_t len;
     ngx_str_t str;
+    const char *message;
     ngx_snprintf((u_char *)buf, sizeof(buf), "%s: %Z", prefix);
     len = ngx_strlen(buf);
     do {
         maj_stat = gss_display_status(&min_stat, error_status, GSS_C_MECH_CODE,
                                       GSS_C_NO_OID, &msg_ctx, &status_string);
+        /* A failed lookup returns no text, and %*s can't copy from NULL. */
+        if (GSS_ERROR(maj_stat)) {
+            gss_release_buffer(&min_stat, &status_string);
+            break;
+        }
         if (sizeof(buf) > len + status_string.length + 2) {
             ngx_snprintf((u_char *)buf + len, sizeof(buf) - len, "%*s:%Z",
                          status_string.length, status_string.value);
@@ -139,7 +150,11 @@ static const char *get_gss_error(ngx_pool_t *p, OM_uint32 error_status, char *pr
 
     str.len = len + 1; /* includes '\0' */
     str.data = (u_char *)buf;
-    return (char *)(ngx_pstrdup(p, &str));
+    message = (char *)ngx_pstrdup(p, &str);
+    /* If the copy fails, log the prefix rather than a NULL string. */
+    if (message == NULL)
+        message = prefix;
+    return message;
 }
 
 static ngx_shm_zone_t *shm_zone;
@@ -1113,6 +1128,13 @@ static krb5_error_code ngx_http_auth_spnego_store_krb5_creds(
     krb5_ccache ccache, krb5_creds *creds) {
     krb5_error_code kerr = 0;
 
+    /* Heimdal can return success with an empty credential when out of
+     * memory. Writing it to the cache would read a NULL principal. */
+    if (creds->client == NULL) {
+        spnego_log_error("Kerberos error: No initial credentials returned");
+        return KRB5KRB_ERR_GENERIC;
+    }
+
     if ((kerr = krb5_cc_initialize(kcontext, ccache, principal))) {
         spnego_log_error("Kerberos error: Cannot initialize ccache");
         spnego_log_krb5_error(kcontext, kerr);
@@ -1352,7 +1374,7 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
         spnego_error(NGX_ERROR);
     }
 
-    free(name);
+    spnego_free_unparsed_name(kcontext, name);
     name = NULL;
 
     realm = ngx_http_auth_spnego_realm_from_str(r->headers_in.user, &realm_len);
@@ -1517,7 +1539,7 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
 
 end:
     if (name)
-        free(name);
+        spnego_free_unparsed_name(kcontext, name);
     if (client)
         krb5_free_principal(kcontext, client);
     if (server)
@@ -1928,7 +1950,9 @@ ngx_http_auth_spnego_build_channel_binding(ngx_http_request_t *r,
         der = der_p = ngx_palloc(r->pool, der_len);
         if (der == NULL)
             return GSS_C_NO_CHANNEL_BINDINGS;
-        i2d_X509(cert, &der_p);
+        /* Make sure the encoding actually succeeds, or we're in big trouble */
+        if (i2d_X509(cert, &der_p) != der_len)
+            return GSS_C_NO_CHANNEL_BINDINGS;
 
         mdctx = EVP_MD_CTX_new();
         if (mdctx == NULL)
@@ -2023,9 +2047,10 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
                              get_gss_error(r->pool, minor_status,
                                            "gss_display_name() failed"),
                              alcf->service_principal);
+        } else {  /* gss_display_name() was successful */
+            spnego_debug2("my_gss_name %*s", human_readable_gss_name.length,
+                          human_readable_gss_name.value);
         }
-        spnego_debug2("my_gss_name %*s", human_readable_gss_name.length,
-                      human_readable_gss_name.value);
         if (human_readable_gss_name.length) {
             gss_release_buffer(&minor_status, &human_readable_gss_name);
         }
