@@ -603,6 +603,7 @@ $(delegation_settings alice)
 		auth_gss_realm OTHER.REALM;
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN}@${KERBEROS_REALM};
+		auth_gss_allow_basic_fallback on;
 		alias /var/www/kerberos/satisfyany;
 	}
 
@@ -1182,7 +1183,6 @@ $(delegation_settings alice)
 		auth_gss_realm ${KERBEROS_REALM};
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
-		auth_gss_allow_basic_fallback off;
 		auth_gss_authorized_principal alice@${KERBEROS_REALM};
 		auth_gss_format_full on;
 		index /auth.php;

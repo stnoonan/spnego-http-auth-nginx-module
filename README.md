@@ -132,13 +132,13 @@ Constrained delegation is currently only supported using the negotiate authentic
 Basic authentication fallback
 -----------------------------
 
-The module falls back to basic authentication by default if no negotiation is
-attempted by the client.  If you are using SPNEGO without SSL, it is recommended
-you disable basic authentication fallback, as the password would be sent in
-plaintext.  This is done by setting `auth_gss_allow_basic_fallback` in the
-config file.
+This module does not enable Basic authentication by default.  To allow clients that
+can't use Negotiate that still need a prompt instead, set `auth_gss_allow_basic_fallback` in the config file like so:
 
-    auth_gss_allow_basic_fallback off
+    auth_gss_allow_basic_fallback on
+
+If you are using SPNEGO without SSL, it is recommended you leave basic
+authentication fallback disabled, as the password would be sent in plaintext.
 
 These options affect the operation of basic authentication:
 * `auth_gss_realm`: Kerberos realm name.  Basic authentication fallback
