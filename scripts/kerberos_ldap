@@ -1322,6 +1322,101 @@ $(delegation_settings alice)
 			auth_gss_authorized_principal alice;
 			index /fallback.php;
 		}
+		location /redirect/public-index/ {
+			index /redirect/public-index/entry;
+			location = /redirect/public-index/entry {
+				internal;
+				auth_gss off;
+				alias /var/www/kerberos/satisfyany;
+			}
+		}
+		location /redirect/public-index-basic/ {
+			auth_gss_allow_basic_fallback on;
+			index /redirect/public-index-basic/entry;
+			location = /redirect/public-index-basic/entry {
+				internal;
+				auth_gss off;
+				alias /var/www/kerberos/satisfyany;
+			}
+		}
+		location /redirect/public-index-401/ {
+			index /redirect/public-index-401/entry;
+			location = /redirect/public-index-401/entry {
+				internal;
+				auth_gss off;
+				add_header X-Test-Redirect-Destination public-index-401 always;
+				return 401;
+			}
+		}
+		location /redirect/public-index-403/ {
+			index /redirect/public-index-403/entry;
+			location = /redirect/public-index-403/entry {
+				internal;
+				auth_gss off;
+				add_header X-Test-Redirect-Destination public-index-403 always;
+				return 403;
+			}
+		}
+		location /redirect/protected-index-204/ {
+			index /redirect/protected-index-204/entry;
+			location = /redirect/protected-index-204/entry {
+				internal;
+				return 204;
+			}
+		}
+		location /redirect/public-index-override/ {
+			index /redirect/public-index-override/entry;
+			location = /redirect/public-index-override/entry {
+				internal;
+				auth_gss off;
+				error_page 403 =200 /redirect/public-index-override/result;
+				return 403;
+			}
+			location = /redirect/public-index-override/result {
+				internal;
+				auth_gss off;
+				add_header X-Test-Error-Page overridden always;
+				alias /var/www/kerberos/satisfyany;
+			}
+		}
+		location /redirect/public-named/ {
+			try_files \$uri @redirect_public;
+		}
+		location /redirect/public-to-public/ {
+			auth_gss off;
+			index /redirect/public-to-public/entry;
+			location = /redirect/public-to-public/entry {
+				internal;
+				add_header X-Test-Redirect-Destination public-to-public always;
+				alias /var/www/kerberos/satisfyany;
+			}
+		}
+		location /redirect/public-refused/ {
+			auth_gss_authorized_principal bob@${KERBEROS_REALM};
+			error_page 403 =200 /redirect/public-refused/result;
+			location = /redirect/public-refused/result {
+				internal;
+				auth_gss off;
+				add_header X-Test-Redirect-Destination "public-refused:\$remote_user" always;
+				alias /var/www/kerberos/satisfyany;
+			}
+		}
+		location /redirect/public-sub/ {
+			index /redirect/public-sub/entry;
+			location = /redirect/public-sub/entry {
+				internal;
+				auth_gss off;
+				auth_request /redirect/public-sub/check;
+				auth_request_set \$subrequest_www_authenticate \$sent_http_www_authenticate;
+				add_header X-Test-Redirect-Destination "public-sub:\$subrequest_www_authenticate" always;
+				alias /var/www/kerberos/satisfyany;
+			}
+			location = /redirect/public-sub/check {
+				internal;
+				auth_gss off;
+				alias /var/www/kerberos/satisfyany;
+			}
+		}
 		location /redirect/denied/ {
 			index /fallback.php;
 		}
@@ -1366,6 +1461,12 @@ $(redirect_settings_locations redirect)
 		location /redirect/relative/ {
 			index index.html;
 		}
+	}
+
+	location @redirect_public {
+		auth_gss off;
+		add_header X-Test-Redirect-Destination public-named always;
+		return 204;
 	}
 
 	location @redirect_auth {
@@ -2285,6 +2386,22 @@ else
 fi
 test_redirect_challenge "http-split/" "Basic" "basic auth" "X-Test-Location: /http-split/index.html"
 test_redirect_challenge "redirect/different-basic/" "Basic"
+test_redirect_token "redirect/public-index/"
+(
+	CURL_NEGOTIATE="${CURL_NEGOTIATE} -H If-Match:\"x\""
+	test_redirect_token "redirect/public-index/" 412 absent
+	exit "${EX}"
+) || EX=1
+test_redirect_token "redirect/public-index-basic/"
+test_redirect_token "redirect/public-index-401/" 401 absent 'X-Test-Redirect-Destination: public-index-401'
+test_redirect_token "redirect/public-index-403/" 403 absent 'X-Test-Redirect-Destination: public-index-403'
+test_redirect_token "redirect/protected-index-204/" 204 absent
+test_redirect_token "redirect/public-index-override/" 200 present 'X-Test-Error-Page: overridden'
+test_redirect_token "redirect/public-index/entry" 404 absent
+test_redirect_token "redirect/public-named/missing.html" 204 present 'X-Test-Redirect-Destination: public-named'
+test_redirect_token "redirect/public-to-public/" 200 absent 'X-Test-Redirect-Destination: public-to-public'
+test_redirect_token "redirect/public-refused/" 200 absent "X-Test-Redirect-Destination: public-refused:alice@${KERBEROS_REALM}"
+test_redirect_token "redirect/public-sub/" 200 present 'X-Test-Redirect-Destination: public-sub:'
 test_path "redirect/denied/" 401 403
 test_redirect_token "redirect/denied/" 403 absent
 test_path "redirect/denied-before/" 401 200
