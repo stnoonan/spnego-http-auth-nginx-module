@@ -461,6 +461,11 @@ EOF
 }
 
 printf "Creating nginx test site ... "
+LOCAL_HTPASSWD="$(mktemp /tmp/spnego_local.htpasswd.XXXXXX)" || die
+trap 'rm -f "${LOCAL_HTPASSWD}"' EXIT
+LOCAL_PW_HASH="$(openssl passwd -apr1 localpw)" || die
+printf 'localuser:%s\n' "${LOCAL_PW_HASH}" > "${LOCAL_HTPASSWD}" || die
+chmod 644 "${LOCAL_HTPASSWD}" || die
 if ! cat <<EOF > /etc/nginx/sites-available/kerberos
 # SPNEGO/Kerberos server test configuration
 #
@@ -557,6 +562,72 @@ server {
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback off;
+	}
+
+	# satisfy any with sibling access handlers: auth_gss must return
+	# NGX_HTTP_UNAUTHORIZED rather than finalizing with NGX_DONE, or later
+	# access modules (allow, auth_basic) never run.
+	location = /satisfyany_allow {
+		satisfy any;
+		allow all;
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback off;
+		alias /var/www/kerberos/satisfyany;
+	}
+
+	location = /satisfyany_basic {
+		satisfy any;
+		auth_basic "local";
+		auth_basic_user_file "${LOCAL_HTPASSWD}";
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback off;
+		alias /var/www/kerberos/satisfyany;
+	}
+
+	# Exercises the allow_basic_fallback on + invalid Negotiate token path
+	# under satisfy any: deny all proves GSS_DECLINED emits a Basic-only 401,
+	# and allow all checks it does not finalize with NGX_DONE before allow all.
+	location = /satisfyany_invalid_neg_deny {
+		satisfy any;
+		deny all;
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback on;
+		alias /var/www/kerberos/satisfyany;
+	}
+
+	location = /satisfyany_invalid_neg {
+		satisfy any;
+		allow all;
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback on;
+		alias /var/www/kerberos/satisfyany;
+	}
+
+	location = /satisfyall_error {
+		satisfy all;
+		error_page 401 /satisfyall_error_body;
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback off;
+	}
+
+	location = /satisfyall_error_body {
+		internal;
+		alias /var/www/kerberos/satisfyany;
 	}
 
 	# Public destinations keep the delegated credentials after a redirect.
@@ -2164,6 +2235,89 @@ test_negotiate_token()
 }
 
 
+# --fail-with-body makes curl exit 22 on 4xx/5xx responses; accept 22 only
+# when expecting an error status, and fail on transport/truncation errors.
+curl_status_ok()
+{
+	CODE="$1"
+	RC="$2"
+	EXPECT="$3"
+
+	if [ "$CODE" != "${EXPECT}" ]; then
+		return 1
+	fi
+	if [ "$RC" -eq 0 ]; then
+		return 0
+	fi
+	[ "$RC" -eq 22 ] && [ "${EXPECT}" -ge 400 ]
+}
+
+
+test_local_basic()
+{
+	SUBURL="$1"
+	LOCAL_USER="$2"
+	LOCAL_PASS="$3"
+	EXPECT="$4"
+
+	printf "curl %s, basic auth (%s): http status (expect %s)=" "${SUBURL}" "${LOCAL_USER}" "${EXPECT}"
+	rm -f "${CURL_OUTPUT}"
+	RC=0
+	CODE="$($CURL_NONEGOTIATE -u "${LOCAL_USER}:${LOCAL_PASS}" -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || RC=$?
+	printf "%s ... " "${CODE}"
+	if curl_status_ok "$CODE" "$RC" "${EXPECT}"; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED (curl exit ${RC})"
+		if [ -e "${CURL_OUTPUT}" ]; then
+			echo "HTTP body:"
+			cat "${CURL_OUTPUT}"
+			echo ""
+		fi
+	fi
+}
+
+# A corrupt Negotiate token with allow_basic_fallback on under satisfy any
+# enters the GSS_DECLINED Basic-only branch (checked on deny all via a
+# Basic-only 401) and must fall through to allow all without NGX_DONE or a
+# stray WWW-Authenticate header on 200.
+test_invalid_negotiate()
+{
+	SUBURL="$1"
+	EXPECT="$2"
+
+	printf "curl %s, invalid negotiate: http status (expect %s)=" "${SUBURL}" "${EXPECT}"
+	rm -f "${CURL_OUTPUT}"
+	TMPHEADERS="$(mktemp)" || die
+	RC=0
+	CODE="$($CURL_NONEGOTIATE -D "${TMPHEADERS}" -H "Authorization: Negotiate AAAA" -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || RC=$?
+	printf "%s ... " "${CODE}"
+	if curl_status_ok "$CODE" "$RC" "${EXPECT}"; then
+		if [ "${EXPECT}" = "200" ] && grep -qi '^WWW-Authenticate:' "${TMPHEADERS}"; then
+			EX=1
+			echo "FAILED (unexpected WWW-Authenticate header on 200)"
+			cat "${TMPHEADERS}"
+		elif [ "${EXPECT}" = "401" ] && { ! grep -qi '^WWW-Authenticate:[[:space:]]*Basic' "${TMPHEADERS}" || grep -qi '^WWW-Authenticate:[[:space:]]*Negotiate' "${TMPHEADERS}"; }; then
+			EX=1
+			echo "FAILED (expected Basic-only WWW-Authenticate challenge)"
+			cat "${TMPHEADERS}"
+		else
+			echo "OK"
+		fi
+	else
+		EX=1
+		echo "FAILED (curl exit ${RC})"
+		if [ -e "${CURL_OUTPUT}" ]; then
+			echo "HTTP body:"
+			cat "${CURL_OUTPUT}"
+			echo ""
+		fi
+	fi
+	rm -f "${TMPHEADERS}"
+}
+
+
 # Base64 alone does not identify a SPNEGO reply token.
 spnego_reply_tokens()
 {
@@ -2357,6 +2511,31 @@ test_path "noauth.php" 200 200
 test_path "auth.php" 401 200
 test_path "delegate.php" 401 200
 test_ldapwhoami "alice"
+test_path "satisfyany_allow" 200 200
+test_path "satisfyany_basic" 401 200
+test_local_basic "satisfyany_basic" "localuser" "wrongpw" 401
+test_local_basic "satisfyany_basic" "localuser" "localpw" 200
+test_invalid_negotiate "satisfyany_invalid_neg_deny" 401
+test_invalid_negotiate "satisfyany_invalid_neg" 200
+
+TMPHEADERS="$(mktemp)" || die
+printf "curl satisfyall_error, no negotiate: 401 with Negotiate and the error page ... "
+rm -f "${CURL_OUTPUT}"
+RC=0
+CODE="$($CURL_NONEGOTIATE -D "${TMPHEADERS}" -w "%{http_code}" \
+	"http://${TEST_HOST_FQDN}:8080/satisfyall_error")" || RC=$?
+HEADERS="$(last_response_headers "${TMPHEADERS}")"
+if curl_status_ok "$CODE" "$RC" 401 &&
+	printf '%s\n' "${HEADERS}" | grep -Fqxi 'WWW-Authenticate: Negotiate' &&
+	[ "$(cat "${CURL_OUTPUT}")" = "OK" ]; then
+	echo "OK"
+else
+	EX=1
+	echo "FAILED (status ${CODE}, curl exit ${RC})"
+	printf '%s\n' "${HEADERS}"
+fi
+rm -f "${TMPHEADERS}"
+
 test_path "satisfyany" 401 200
 test_negotiate_token "satisfyany"
 test_path "service_name_empty" 401 200 8084
