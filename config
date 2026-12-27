@@ -39,6 +39,8 @@ fi
 GSSAPI_INCS=$(echo "$GSSAPI_CFLAGS" | tr ' ' '\n' | sed -n 's/^-I//p' | tr '\n' ' ')
 GSSAPI_OTHER_CFLAGS=$(echo "$GSSAPI_CFLAGS" | tr ' ' '\n' | grep -v '^-I' | tr '\n' ' ')
 CFLAGS="$CFLAGS $GSSAPI_OTHER_CFLAGS"
+# The feature tests don't use CFLAGS
+CC_TEST_FLAGS="$CC_TEST_FLAGS $GSSAPI_OTHER_CFLAGS"
 
 # MIT declares its GSSAPI extensions in gssapi_ext.h, Heimdal in gssapi.h
 if [ "$GSSAPI_FLAVOR" = "MIT" ]; then
