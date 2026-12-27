@@ -118,31 +118,41 @@ static ngx_int_t ngx_http_auth_spnego_add_www_authenticate(ngx_http_request_t *r
                                                             ngx_str_t *value,
                                                             ngx_uint_t hash);
 
-static const char *get_gss_error(ngx_pool_t *p, OM_uint32 error_status, char *prefix) {
+/* The major status is the GSSAPI error, the minor status has the details
+ * from the mechanism. */
+static const char *get_gss_error(ngx_pool_t *p, OM_uint32 major_status,
+                                 OM_uint32 minor_status, char *prefix) {
     OM_uint32 maj_stat, min_stat;
-    OM_uint32 msg_ctx = 0;
+    OM_uint32 msg_ctx;
+    OM_uint32 status[2] = {major_status, minor_status};
+    int type[2] = {GSS_C_GSS_CODE, GSS_C_MECH_CODE};
     gss_buffer_desc status_string;
     char buf[1024];
     size_t len;
     ngx_str_t str;
+    ngx_uint_t i;
     const char *message;
-    ngx_snprintf((u_char *)buf, sizeof(buf), "%s: %Z", prefix);
+    ngx_snprintf((u_char *)buf, sizeof(buf), "%s:%Z", prefix);
     len = ngx_strlen(buf);
-    do {
-        maj_stat = gss_display_status(&min_stat, error_status, GSS_C_MECH_CODE,
-                                      GSS_C_NO_OID, &msg_ctx, &status_string);
-        /* A failed lookup returns no text, and %*s can't copy from NULL. */
-        if (GSS_ERROR(maj_stat)) {
+    for (i = 0; i < 2; i++) {
+        msg_ctx = 0;
+        do {
+            maj_stat = gss_display_status(&min_stat, status[i], type[i],
+                                          GSS_C_NO_OID, &msg_ctx,
+                                          &status_string);
+            /* A failed lookup returns no text, and %*s can't copy from NULL. */
+            if (GSS_ERROR(maj_stat)) {
+                gss_release_buffer(&min_stat, &status_string);
+                break;
+            }
+            if (sizeof(buf) > len + status_string.length + 3) {
+                ngx_snprintf((u_char *)buf + len, sizeof(buf) - len, " %*s:%Z",
+                             status_string.length, status_string.value);
+                len += (status_string.length + 2);
+            }
             gss_release_buffer(&min_stat, &status_string);
-            break;
-        }
-        if (sizeof(buf) > len + status_string.length + 2) {
-            ngx_snprintf((u_char *)buf + len, sizeof(buf) - len, "%*s:%Z",
-                         status_string.length, status_string.value);
-            len += (status_string.length + 1);
-        }
-        gss_release_buffer(&min_stat, &status_string);
-    } while (!GSS_ERROR(maj_stat) && msg_ctx != 0);
+        } while (msg_ctx != 0);
+    }
 
     str.len = len + 1; /* includes '\0' */
     str.data = (u_char *)buf;
@@ -1179,7 +1189,7 @@ static krb5_error_code ngx_http_auth_spnego_store_gss_creds(
 
     major_status = gss_krb5_copy_ccache(&minor_status, creds, ccache);
     if (GSS_ERROR(major_status)) {
-        spnego_log_error("%s", get_gss_error(r->pool, minor_status,
+        spnego_log_error("%s", get_gss_error(r->pool, major_status, minor_status,
                                              "ngx_http_auth_spnego_store_gss_creds() failed"));
         return KRB5_CC_WRITE;
     }
@@ -1539,7 +1549,7 @@ static krb5_error_code ngx_http_auth_spnego_user_cred(
     major_status = gss_krb5_import_cred(&minor_status, *ccache, NULL, NULL,
                                         user);
     if (GSS_ERROR(major_status)) {
-        spnego_log_error("%s", get_gss_error(r->pool, minor_status,
+        spnego_log_error("%s", get_gss_error(r->pool, major_status, minor_status,
                                              "gss_krb5_import_cred() failed"));
         return KRB5KRB_ERR_GENERIC;
     }
@@ -1602,7 +1612,7 @@ static krb5_error_code ngx_http_auth_spnego_check_ticket(
             &minor_status, &accept_context, acceptor, &token,
             GSS_C_NO_CHANNEL_BINDINGS, NULL, NULL, &reply, NULL, NULL, NULL);
     if (major_status != GSS_S_COMPLETE)
-        spnego_debug1("%s", get_gss_error(r->pool, minor_status,
+        spnego_debug1("%s", get_gss_error(r->pool, major_status, minor_status,
                                           "Basic credentials not accepted"));
 
     gss_release_buffer(&minor_status2, &token);
@@ -2454,7 +2464,7 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
                             (gss_OID)GSS_KRB5_NT_PRINCIPAL_NAME, &my_gss_name);
         if (GSS_ERROR(major_status)) {
             spnego_log_error("%s Used service principal: %s",
-                             get_gss_error(r->pool, minor_status,
+                             get_gss_error(r->pool, major_status, minor_status,
                                            "gss_import_name() failed"),
                              alcf->service_principal);
             spnego_error(NGX_ERROR);
@@ -2465,7 +2475,7 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
 
         if (GSS_ERROR(major_status)) {
             spnego_log_error("%s Used service principal: %s",
-                             get_gss_error(r->pool, minor_status,
+                             get_gss_error(r->pool, major_status, minor_status,
                                            "gss_display_name() failed"),
                              alcf->service_principal);
         } else {  /* gss_display_name() was successful */
@@ -2490,7 +2500,7 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
 
         if (GSS_ERROR(major_status)) {
             spnego_log_error("%s Used service principal: %s",
-                             get_gss_error(r->pool, minor_status,
+                             get_gss_error(r->pool, major_status, minor_status,
                                            "gss_acquire_cred() failed"),
                              (u_char *)service.value);
             spnego_error(NGX_ERROR);
@@ -2522,7 +2532,7 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
         &ret_flags, NULL, &delegated_creds);
 
     if (GSS_ERROR(major_status)) {
-        spnego_debug1("%s", get_gss_error(r->pool, minor_status,
+        spnego_debug1("%s", get_gss_error(r->pool, major_status, minor_status,
                                           "gss_accept_sec_context() failed"));
         spnego_error(NGX_DECLINED);
     }
@@ -2562,7 +2572,7 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
     major_status =
         gss_display_name(&minor_status, client_name, &output_token, NULL);
     if (GSS_ERROR(major_status)) {
-        spnego_log_error("%s", get_gss_error(r->pool, minor_status,
+        spnego_log_error("%s", get_gss_error(r->pool, major_status, minor_status,
                                              "gss_display_name() failed"));
         spnego_error(NGX_ERROR);
     }
@@ -2575,7 +2585,7 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
         major_status = gss_localname(&minor_status, client_name, &krb5_mech,
                                      &output_token);
         if (GSS_ERROR(major_status)) {
-            spnego_log_error("%s", get_gss_error(r->pool, minor_status,
+            spnego_log_error("%s", get_gss_error(r->pool, major_status, minor_status,
                                                  "gss_localname() failed"));
             spnego_error(NGX_DECLINED);
         }
