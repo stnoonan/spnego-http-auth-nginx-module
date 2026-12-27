@@ -35,6 +35,7 @@ LDAP_KADMIN_PW="kadmintest"
 LDAP_ADMIN_DN="cn=admin,${LDAP_BASE_DN}"
 LDAP_ADMIN_PW="test"
 KRB_BOB_PW="bob@BOB@123"
+KRB_WRONGKEY_PW="wrongkey@PW@123"
 KERBEROS_REALM="$(echo "${DOMAIN}" | tr "[:lower:]" "[:upper:]")"
 export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive
@@ -518,6 +519,32 @@ server {
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
+	}
+
+	# No auth_gss_service_name or auth_gss_realm, as in the default
+	# configuration, and a keytab path with its type written out.
+	location /fallback_default.php {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-fpm.sock;
+                auth_gss on;
+                auth_gss_keytab FILE:/etc/krb5.http.keytab;
+                auth_gss_allow_basic_fallback on;
+                auth_gss_authorized_principal bob@${KERBEROS_REALM};
+                auth_gss_format_full on;
+                fastcgi_param HTTP_AUTHORIZATION "";
+	}
+
+	location /fallback_service.php {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-fpm.sock;
+                auth_gss on;
+                auth_gss_realm ${KERBEROS_REALM};
+                auth_gss_keytab /etc/krb5.http.keytab;
+                auth_gss_service_name HTTP;
+                auth_gss_allow_basic_fallback on;
+                auth_gss_authorized_principal bob@${KERBEROS_REALM};
+                auth_gss_format_full on;
+                fastcgi_param HTTP_AUTHORIZATION "";
 	}
 
 	location /delegate.php {
@@ -1161,6 +1188,45 @@ $(delegation_settings alice)
                 fastcgi_param HTTP_AUTHORIZATION "";
                 fastcgi_param KRB5CCNAME \$krb5_cc_name;
                 auth_gss_service_ccache /tmp/krb5cc_nginx;
+	}
+
+	# Basic auth usernames with a NUL byte: Kerberos only sees the part
+	# before the NUL, so the regex must not see the part after it.
+	location /nul_regex.php {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-fpm.sock;
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback on;
+		auth_gss_format_full on;
+		auth_gss_authorized_principal_regex "^.*/admin@${KERBEROS_REALM}\$";
+		fastcgi_param HTTP_AUTHORIZATION "";
+	}
+
+	location /nul_regex_short.php {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-fpm.sock;
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback on;
+		auth_gss_authorized_principal_regex "/admin\$";
+		fastcgi_param HTTP_AUTHORIZATION "";
+	}
+
+	# Same settings as /nul_regex.php, so the saved login is checked
+	# against its regex again after the internal redirect.
+	location /nul_entry/ {
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback on;
+		auth_gss_format_full on;
+		try_files /no-such-file /nul_regex.php;
 	}
 
 	location /regex_refused.php {
@@ -1932,13 +1998,15 @@ done
 for p in header_clear header_wrong header_wrong_then header_bogus short_error; do
 	cp /var/www/kerberos/noauth.php "/var/www/kerberos/${p}.php" || die
 done
-for p in regex_ok regex_refused; do
+for p in regex_ok regex_refused nul_regex nul_regex_short; do
 	cp /var/www/kerberos/auth.php "/var/www/kerberos/${p}.php" || die
 done
 for p in assigned_ccache_copy deny_copy_no_ccache; do
 	cp /var/www/kerberos/cache_denied.php "/var/www/kerberos/${p}.php" || die
 done
 cp /var/www/kerberos/fallback.php /var/www/kerberos/nobasic.php || die
+cp /var/www/kerberos/fallback.php /var/www/kerberos/fallback_default.php || die
+cp /var/www/kerberos/fallback.php /var/www/kerberos/fallback_service.php || die
 cp /var/www/kerberos/delegate.php /var/www/kerberos/delegate_assigned_before.php || die
 cp /var/www/kerberos/delegate.php /var/www/kerberos/public_delegate.php || die
 cp /var/www/kerberos/delegate.php /var/www/kerberos/public_sub_delegate.php || die
@@ -2025,6 +2093,34 @@ test_path()
 	CODE="$($CURL_NEGOTIATE -w "%{http_code}" "${URL}")" || true
 	printf "%s ... " "${CODE}"
 	if [ "$CODE" = "${EXPECT2}" ]; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
+		if [ -e "${CURL_OUTPUT}" ]; then
+			echo "HTTP body:"
+			cat "${CURL_OUTPUT}"
+			echo ""
+		fi
+	fi
+}
+
+# Basic auth with a raw credential: $2 is a printf format for the
+# "user:password" bytes (\\000 is a NUL byte).
+test_basic_raw()
+{
+	SUBURL="$1"
+	CRED="$2"
+	EXPECT="$3"
+
+	printf "curl %s, basic auth as %s: http status (expect %s)=" \
+		"${SUBURL}" "$(printf "${CRED}" | cat -v)" "${EXPECT}"
+	rm -f "${CURL_OUTPUT}"
+	CODE="$($CURL_NONEGOTIATE \
+		-H "Authorization: Basic $(printf "${CRED}" | base64 -w0)" \
+		-w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || true
+	printf "%s ... " "${CODE}"
+	if [ "$CODE" = "${EXPECT}" ]; then
 		echo "OK"
 	else
 		EX=1
@@ -2489,6 +2585,81 @@ printf "Destroying Kerberos tickets ... "
 kdestroy -q > /dev/null 2>&1 || true
 echo "OK"
 test_basic "fallback.php" 401 200
+test_basic "fallback_service.php" 401 200
+test_basic "fallback_default.php" 401 200
+
+printf "Replacing HTTP keytab with an unrelated principal ... "
+mv /etc/krb5.http.keytab /etc/krb5.http.keytab.save || die
+cp krb5.alice.keytab /etc/krb5.http.keytab || die
+chown root:www-data /etc/krb5.http.keytab || die
+chmod 0640 /etc/krb5.http.keytab || die
+echo "OK"
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
+test_basic "fallback.php" 401 401
+printf "Checking error.log for the missing service key ... "
+if tail -c "+$((ERROR_LOG_SIZE + 1))" /var/log/nginx/error.log | grep -q 'No key of the service in keytab /etc/krb5.http.keytab'; then
+	echo "OK"
+else
+	echo "FAILED"
+	EX=1
+fi
+test_basic "fallback_service.php" 401 401
+# Without auth_gss_service_name any key can verify, as for Negotiate.
+test_basic "fallback_default.php" 401 200
+
+printf "Replacing HTTP keytab with the wrong key ... "
+HTTP_KVNO="$(klist -k /etc/krb5.http.keytab.save | awk '$1 ~ /^[0-9]+$/ { print $1; exit }')" || die
+if [ -z "${HTTP_KVNO}" ]; then
+	die
+fi
+rm -f /etc/krb5.http.keytab || die
+printf "add_entry -password -p HTTP/%s@%s -k %s -e aes256-cts-hmac-sha1-96\n%s\nwrite_kt %s\n" \
+	"${TEST_HOST_FQDN}" "${KERBEROS_REALM}" "${HTTP_KVNO}" \
+	"${KRB_WRONGKEY_PW}" "/etc/krb5.http.keytab" | ktutil > /dev/null || die
+chown root:www-data /etc/krb5.http.keytab || die
+chmod 0640 /etc/krb5.http.keytab || die
+echo "OK"
+test_basic "fallback.php" 401 401
+test_basic "fallback_service.php" 401 401
+test_basic "fallback_default.php" 401 401
+
+printf "Adding an unrelated principal to the wrong-key keytab ... "
+printf "read_kt krb5.alice.keytab\nwrite_kt %s\n" "/etc/krb5.http.keytab" | ktutil > /dev/null || die
+echo "OK"
+# The configured service principal fails, then the next key verifies.
+test_basic "fallback_default.php" 401 200
+
+printf "Restoring HTTP keytab ... "
+mv /etc/krb5.http.keytab.save /etc/krb5.http.keytab || die
+echo "OK"
+test_basic "fallback.php" 401 200
+
+printf "Replacing HTTP keytab with the key of another HTTP host ... "
+kadmin.local -q "addprinc -randkey -policy defaultpol HTTP/alias.${TEST_HOST_FQDN}" > /dev/null || die
+mv /etc/krb5.http.keytab /etc/krb5.http.keytab.save || die
+kadmin.local -q "ktadd -k /etc/krb5.http.keytab HTTP/alias.${TEST_HOST_FQDN}" > /dev/null || die
+chown root:www-data /etc/krb5.http.keytab || die
+chmod 0640 /etc/krb5.http.keytab || die
+echo "OK"
+test_basic "fallback.php" 401 401
+# A service name without a host accepts the key of any host of that service.
+test_basic "fallback_service.php" 401 200
+
+printf "Restoring HTTP keytab ... "
+mv /etc/krb5.http.keytab.save /etc/krb5.http.keytab || die
+echo "OK"
+
+printf "Raising the HTTP key version on the KDC without a new key ... "
+kadmin.local -q "modprinc -kvno $((HTTP_KVNO + 1)) HTTP/${TEST_HOST_FQDN}@${KERBEROS_REALM}" > /dev/null || die
+echo "OK"
+# Without auth_gss_service_name, Negotiate accepts a keytab one key version
+# behind the KDC, and so must Basic.
+test_basic "fallback_default.php" 401 200
+printf "Restoring the HTTP key version on the KDC ... "
+kadmin.local -q "modprinc -kvno ${HTTP_KVNO} HTTP/${TEST_HOST_FQDN}@${KERBEROS_REALM}" > /dev/null || die
+echo "OK"
+test_basic "fallback.php" 401 200
+
 test_path "fallback.php" 401 401
 test_path "noauth.php" 200 200
 test_path "auth.php" 401 401
@@ -2684,6 +2855,15 @@ fi
 test_redirect_token "redirect/error/missing.html" 404
 test_path "redirect/regex-ok/" 401 200
 test_path "redirect/regex-refused/" 401 403
+test_basic_raw "nul_regex.php" "bob:${KRB_BOB_PW}" 403
+test_basic_raw "nul_regex.php" "bob\\000/admin@${KERBEROS_REALM}:${KRB_BOB_PW}" 401
+test_basic_raw "nul_regex_short.php" "bob:${KRB_BOB_PW}" 403
+test_basic_raw "nul_regex_short.php" "bob\\000/admin:${KRB_BOB_PW}" 401
+test_basic_raw "nul_regex_short.php" "bob@${KERBEROS_REALM}\\000/admin:${KRB_BOB_PW}" 401
+test_basic_raw "nul_entry/" "bob:${KRB_BOB_PW}" 403
+test_basic_raw "nul_entry/" "bob\\000/admin@${KERBEROS_REALM}:${KRB_BOB_PW}" 401
+test_basic_raw "fallback.php" "bob:${KRB_BOB_PW}" 200
+test_basic_raw "fallback.php" "bob:${KRB_BOB_PW}\\000x" 401
 test_path "redirect/satisfy-user/" 401 200
 test_redirect_token "redirect/short-names/"
 test_redirect_token "redirect/short-error/" 401 absent

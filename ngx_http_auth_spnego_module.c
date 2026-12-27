@@ -1351,7 +1351,356 @@ ngx_http_auth_spnego_realm_from_str(ngx_str_t s, size_t *realm_len)
     return at + 1;
 }
 
+#if (NGX_HAVE_HEIMDAL_GSSAPI)
+/* Heimdal gives a principal's realm and components as C strings. */
+static bool ngx_http_auth_spnego_same_service(krb5_context kcontext,
+                                              krb5_principal service,
+                                              krb5_principal princ) {
+    const char *name = krb5_principal_get_comp_string(kcontext, service, 0);
+    const char *comp = krb5_principal_get_comp_string(kcontext, princ, 0);
 
+    if (name == NULL || comp == NULL)
+        return false;
+
+    return ngx_strcmp(name, comp) == 0;
+}
+
+static bool ngx_http_auth_spnego_same_realm(krb5_context kcontext,
+                                            ngx_str_t *realm,
+                                            krb5_principal princ) {
+    const char *name = krb5_principal_get_realm(kcontext, princ);
+
+    if (name == NULL || ngx_strlen(name) != realm->len)
+        return false;
+
+    return ngx_strncmp(name, realm->data, realm->len) == 0;
+}
+#else
+/* MIT gives them as counted data. */
+static bool ngx_http_auth_spnego_same_service(krb5_context kcontext,
+                                              krb5_principal service,
+                                              krb5_principal princ) {
+    krb5_data *name = krb5_princ_component(kcontext, service, 0);
+    krb5_data *comp = krb5_princ_component(kcontext, princ, 0);
+
+    if (name == NULL || comp == NULL || name->length != comp->length)
+        return false;
+
+    return ngx_memcmp(name->data, comp->data, name->length) == 0;
+}
+
+static bool ngx_http_auth_spnego_same_realm(krb5_context kcontext,
+                                            ngx_str_t *realm,
+                                            krb5_principal princ) {
+    krb5_data *name = krb5_princ_realm(kcontext, princ);
+
+    if (name->length != realm->len)
+        return false;
+
+    return ngx_memcmp(name->data, realm->data, realm->len) == 0;
+}
+#endif
+
+/* Adds a keytab principal to the list of principals to check. */
+static krb5_error_code ngx_http_auth_spnego_add_principal(
+    krb5_context kcontext, ngx_pool_t *pool, ngx_array_t **princs,
+    krb5_principal princ) {
+    krb5_principal copy, *elts;
+    ngx_uint_t i;
+    krb5_error_code code;
+
+    if (!*princs) {
+        *princs = ngx_array_create(pool, 4, sizeof(krb5_principal));
+        if (!*princs)
+            return ENOMEM;
+    }
+
+    /* A principal with several keys in the keytab is tried at most once. */
+    elts = (*princs)->elts;
+    for (i = 0; i < (*princs)->nelts; i++) {
+        if (krb5_principal_compare(kcontext, elts[i], princ))
+            return 0;
+    }
+
+    code = krb5_copy_principal(kcontext, princ, &copy);
+    if (code)
+        return code;
+
+    elts = ngx_array_push(*princs);
+    if (!elts) {
+        krb5_free_principal(kcontext, copy);
+        return ENOMEM;
+    }
+    *elts = copy;
+    return 0;
+}
+
+/* Frees the list of principals to check. */
+static void ngx_http_auth_spnego_free_principals(krb5_context kcontext,
+                                                 ngx_array_t *princs) {
+    krb5_principal *elts;
+    ngx_uint_t i;
+
+    if (!princs)
+        return;
+
+    elts = princs->elts;
+    for (i = 0; i < princs->nelts; i++)
+        krb5_free_principal(kcontext, elts[i]);
+    princs->nelts = 0;
+}
+
+/*
+ * Tells whether a keytab principal belongs to the configured service.
+ * service is NULL when auth_gss_service_name is empty.
+ */
+static bool ngx_http_auth_spnego_is_service(
+    krb5_context kcontext, ngx_http_auth_spnego_loc_conf_t *alcf,
+    krb5_principal server, krb5_principal service, krb5_principal princ) {
+    if (ngx_strchr(alcf->srvcname.data, '/'))
+        return krb5_principal_compare_any_realm(kcontext, server, princ);
+
+    if (!service)
+        return true;
+
+    return ngx_http_auth_spnego_same_service(kcontext, service, princ);
+}
+
+/*
+ * Collects the keytab principals of the configured service.  The keytab is
+ * read completely before any service ticket is requested, so a file keytab is
+ * not kept locked while the KDC answers.
+ */
+static krb5_error_code ngx_http_auth_spnego_service_principals(
+    krb5_context kcontext, ngx_pool_t *pool, krb5_keytab keytab,
+    ngx_http_auth_spnego_loc_conf_t *alcf, krb5_principal server,
+    ngx_array_t **princs) {
+    krb5_kt_cursor cursor;
+    krb5_keytab_entry entry;
+    krb5_principal service = NULL;
+    krb5_error_code code = 0;
+    krb5_error_code next;
+
+    if (alcf->srvcname.len && !ngx_strchr(alcf->srvcname.data, '/')) {
+        code = krb5_parse_name_flags(kcontext,
+                                     (const char *)alcf->srvcname.data,
+                                     KRB5_PRINCIPAL_PARSE_NO_REALM, &service);
+        if (code)
+            return code;
+    }
+
+    code = krb5_kt_start_seq_get(kcontext, keytab, &cursor);
+    if (code) {
+        if (service)
+            krb5_free_principal(kcontext, service);
+        return code;
+    }
+
+    /* Heimdal frees the entry it is given when it cannot read the next one. */
+    ngx_memzero(&entry, sizeof(entry));
+
+    while ((next = krb5_kt_next_entry(kcontext, keytab, &entry,
+                                      &cursor)) == 0) {
+        if (ngx_http_auth_spnego_is_service(kcontext, alcf, server, service,
+                                            entry.principal))
+            code = ngx_http_auth_spnego_add_principal(kcontext, pool, princs,
+                                                      entry.principal);
+        krb5_kt_free_entry(kcontext, &entry);
+        if (code)
+            break;
+    }
+
+    krb5_kt_end_seq_get(kcontext, keytab, &cursor);
+    if (service)
+        krb5_free_principal(kcontext, service);
+
+    /* A failed add also stops the loop before KRB5_KT_END. */
+    if (code == 0 && next != KRB5_KT_END)
+        code = next;
+    return code;
+}
+
+/*
+ * GSS-API can only use the user's ticket through a credential cache.  Reusing
+ * the ticket krb5_get_init_creds_password() already obtained, instead of
+ * gss_acquire_cred_with_password(), avoids sending the password to the KDC a
+ * second time for every Basic login.
+ */
+static krb5_error_code ngx_http_auth_spnego_user_cred(
+    ngx_http_request_t *r, krb5_context kcontext, krb5_creds *creds,
+    krb5_ccache *ccache, gss_cred_id_t *user) {
+    OM_uint32 major_status, minor_status;
+    krb5_error_code code;
+
+    code = krb5_cc_new_unique(kcontext, "MEMORY", NULL, ccache);
+    if (!code)
+        code = ngx_http_auth_spnego_store_krb5_creds(r, kcontext,
+                                                     creds->client, *ccache,
+                                                     creds);
+    if (code)
+        return code;
+
+    major_status = gss_krb5_import_cred(&minor_status, *ccache, NULL, NULL,
+                                        user);
+    if (GSS_ERROR(major_status)) {
+        spnego_log_error("%s", get_gss_error(r->pool, minor_status,
+                                             "gss_krb5_import_cred() failed"));
+        return KRB5KRB_ERR_GENERIC;
+    }
+    return 0;
+}
+
+/*
+ * Checks the user's credentials by requesting a ticket for princ and
+ * accepting it with the keytab.  GSS-API is used instead of
+ * krb5_verify_init_creds() because it accepts an older key version in the
+ * keytab when given a NULL principal.
+ */
+static krb5_error_code ngx_http_auth_spnego_check_ticket(
+    ngx_http_request_t *r, krb5_context kcontext,
+    ngx_http_auth_spnego_loc_conf_t *alcf, gss_cred_id_t user,
+    krb5_keytab keytab, krb5_principal princ) {
+    OM_uint32 major_status, minor_status, minor_status2;
+    gss_buffer_desc service;
+    gss_buffer_desc token = GSS_C_EMPTY_BUFFER;
+    gss_buffer_desc reply = GSS_C_EMPTY_BUFFER;
+    gss_name_t target = GSS_C_NO_NAME;
+    gss_cred_id_t acceptor = GSS_C_NO_CREDENTIAL;
+    gss_ctx_id_t init_context = GSS_C_NO_CONTEXT;
+    gss_ctx_id_t accept_context = GSS_C_NO_CONTEXT;
+    gss_OID_desc krb5_mech = *gss_mech_krb5;
+    krb5_principal keytab_principal;
+    char *unparsed;
+
+    /*
+     * A NULL principal lets gss_krb5_import_cred() use every key in the
+     * keytab, as Negotiate does without auth_gss_service_name.
+     */
+    keytab_principal = NULL;
+    if (alcf->srvcname.len)
+        keytab_principal = princ;
+
+    if (krb5_unparse_name(kcontext, princ, &unparsed))
+        return KRB5KRB_ERR_GENERIC;
+
+    /* Heimdal's GSS-API imports a principal only from its text form. */
+    service.value = unparsed;
+    service.length = ngx_strlen(unparsed);
+    major_status = gss_import_name(&minor_status, &service,
+                                   (gss_OID)GSS_KRB5_NT_PRINCIPAL_NAME,
+                                   &target);
+    spnego_free_unparsed_name(kcontext, unparsed);
+
+    if (!GSS_ERROR(major_status))
+        major_status = gss_krb5_import_cred(&minor_status, NULL,
+                                            keytab_principal, keytab,
+                                            &acceptor);
+    /* Without GSS_C_MUTUAL_FLAG the exchange is a single token. */
+    if (!GSS_ERROR(major_status))
+        major_status = gss_init_sec_context(
+            &minor_status, user, &init_context, target, &krb5_mech, 0,
+            GSS_C_INDEFINITE, GSS_C_NO_CHANNEL_BINDINGS, GSS_C_NO_BUFFER,
+            NULL, &token, NULL, NULL);
+    if (!GSS_ERROR(major_status))
+        major_status = gss_accept_sec_context(
+            &minor_status, &accept_context, acceptor, &token,
+            GSS_C_NO_CHANNEL_BINDINGS, NULL, NULL, &reply, NULL, NULL, NULL);
+    if (major_status != GSS_S_COMPLETE)
+        spnego_debug1("%s", get_gss_error(r->pool, minor_status,
+                                          "Basic credentials not accepted"));
+
+    gss_release_buffer(&minor_status2, &token);
+    gss_release_buffer(&minor_status2, &reply);
+    gss_delete_sec_context(&minor_status2, &init_context, GSS_C_NO_BUFFER);
+    gss_delete_sec_context(&minor_status2, &accept_context, GSS_C_NO_BUFFER);
+    gss_release_cred(&minor_status2, &acceptor);
+    gss_release_name(&minor_status2, &target);
+    if (major_status != GSS_S_COMPLETE)
+        return KRB5KRB_ERR_GENERIC;
+    return 0;
+}
+
+/*
+ * Tells whether princ is in auth_gss_realm, the realm of user names without
+ * a realm.  The check tries keys in that realm first.  With an empty
+ * auth_gss_service_name this is true for every principal, because Negotiate
+ * then accepts any key in the keytab.
+ */
+static bool ngx_http_auth_spnego_in_realm(krb5_context kcontext,
+                                          ngx_http_auth_spnego_loc_conf_t *alcf,
+                                          krb5_principal princ) {
+    if (alcf->srvcname.len == 0)
+        return true;
+
+    return ngx_http_auth_spnego_same_realm(kcontext, &alcf->realm, princ);
+}
+
+/*
+ * Checks the user's ticket against the service principals until one accepts
+ * it.  Principals in the realm of user names are tried first.
+ */
+static krb5_error_code ngx_http_auth_spnego_check_principals(
+    ngx_http_request_t *r, krb5_context kcontext,
+    ngx_http_auth_spnego_loc_conf_t *alcf, gss_cred_id_t user,
+    krb5_keytab keytab, ngx_array_t *princs) {
+    krb5_principal *princ = princs->elts;
+    ngx_uint_t i;
+    krb5_error_code code = KRB5_KT_NOTFOUND;
+
+    for (i = 0; i < princs->nelts; i++) {
+        if (!ngx_http_auth_spnego_in_realm(kcontext, alcf, princ[i]))
+            continue;
+        code = ngx_http_auth_spnego_check_ticket(r, kcontext, alcf, user,
+                                                 keytab, princ[i]);
+        if (code == 0)
+            return 0;
+    }
+
+    for (i = 0; i < princs->nelts; i++) {
+        if (ngx_http_auth_spnego_in_realm(kcontext, alcf, princ[i]))
+            continue;
+        code = ngx_http_auth_spnego_check_ticket(r, kcontext, alcf, user,
+                                                 keytab, princ[i]);
+        if (code == 0)
+            return 0;
+    }
+    return code;
+}
+
+/*
+ * Verifies that the real KDC checked the user's password.  A service ticket
+ * for the user must be accepted with a key of the configured service from the
+ * keytab, or with any key when auth_gss_service_name is empty.  Returns
+ * KRB5_KT_NOTFOUND when the keytab holds no key of the service.
+ */
+static krb5_error_code ngx_http_auth_spnego_verify_basic_creds(
+    ngx_http_request_t *r, krb5_context kcontext,
+    ngx_http_auth_spnego_loc_conf_t *alcf, krb5_principal server,
+    krb5_keytab keytab, krb5_creds *creds) {
+    krb5_ccache ccache = NULL;
+    gss_cred_id_t user = GSS_C_NO_CREDENTIAL;
+    OM_uint32 minor_status;
+    ngx_array_t *princs = NULL;
+    krb5_error_code code;
+
+    code = ngx_http_auth_spnego_service_principals(kcontext, r->pool, keytab,
+                                                   alcf, server, &princs);
+    /* On success, princs is NULL exactly when no keytab principal matched. */
+    if (code == 0 && !princs)
+        code = KRB5_KT_NOTFOUND;
+    if (code == 0)
+        code = ngx_http_auth_spnego_user_cred(r, kcontext, creds, &ccache,
+                                              &user);
+    if (code == 0)
+        code = ngx_http_auth_spnego_check_principals(r, kcontext, alcf, user,
+                                                     keytab, princs);
+    ngx_http_auth_spnego_free_principals(kcontext, princs);
+
+    gss_release_cred(&minor_status, &user);
+    if (ccache)
+        krb5_cc_destroy(kcontext, ccache);
+    return code;
+}
 
 ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
                                      ngx_http_auth_spnego_ctx_t *ctx,
@@ -1366,6 +1715,7 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
     krb5_principal client = NULL;
     krb5_principal server = NULL;
     krb5_creds creds;
+    krb5_keytab keytab = NULL;
     krb5_get_init_creds_opt *options = NULL;
     char *name = NULL;
     u_char *realm = NULL;
@@ -1377,23 +1727,45 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    code = krb5_parse_name(kcontext, alcf->service_principal, &server);
+    /* The keytab search below also works without a service principal. */
+    if (alcf->service_principal != NULL) {
+        code = krb5_parse_name(kcontext, alcf->service_principal, &server);
 
-    if (code) {
-        spnego_log_error("Kerberos error:  Unable to parse service name");
-        spnego_log_krb5_error(kcontext, code);
-        spnego_error(NGX_ERROR);
+        if (code) {
+            spnego_log_error("Kerberos error:  Unable to parse service name");
+            spnego_log_krb5_error(kcontext, code);
+            spnego_error(NGX_ERROR);
+        }
+
+        code = krb5_unparse_name(kcontext, server, &name);
+        if (code) {
+            spnego_log_error("Kerberos error: Cannot unparse servicename");
+            spnego_log_krb5_error(kcontext, code);
+            spnego_error(NGX_ERROR);
+        }
+
+        spnego_free_unparsed_name(kcontext, name);
+        name = NULL;
     }
 
-    code = krb5_unparse_name(kcontext, server, &name);
-    if (code) {
-        spnego_log_error("Kerberos error: Cannot unparse servicename");
-        spnego_log_krb5_error(kcontext, code);
-        spnego_error(NGX_ERROR);
+    /* krb5_parse_name() below reads the name as a C string, while the
+     * auth_gss_authorized_principal(_regex) checks and $remote_user use
+     * its full length. A NUL byte would make them see different names. */
+    if (ngx_strlchr(r->headers_in.user.data,
+                    r->headers_in.user.data + r->headers_in.user.len, '\0')
+        != NULL) {
+        spnego_log_error("Basic auth username contains a NUL byte");
+        spnego_error(NGX_DECLINED);
     }
 
-    spnego_free_unparsed_name(kcontext, name);
-    name = NULL;
+    /* The password is also passed to Kerberos as a C string, so a NUL byte
+     * would silently truncate it. */
+    if (ngx_strlchr(r->headers_in.passwd.data,
+                    r->headers_in.passwd.data + r->headers_in.passwd.len, '\0')
+        != NULL) {
+        spnego_log_error("Basic auth password contains a NUL byte");
+        spnego_error(NGX_DECLINED);
+    }
 
     realm = ngx_http_auth_spnego_realm_from_str(r->headers_in.user, &realm_len);
     user.len = r->headers_in.user.len + 1;
@@ -1509,6 +1881,15 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
     ngx_memcpy(passwd, r->headers_in.passwd.data, r->headers_in.passwd.len);
     passwd[r->headers_in.passwd.len] = '\0';
 
+    /* keytab_prefix_path would double a FILE: prefix the admin wrote. */
+    code = krb5_kt_resolve(kcontext, alcf->keytab_path, &keytab);
+    if (code) {
+        spnego_log_error("Kerberos error: Cannot resolve keytab %s",
+                         alcf->keytab_path);
+        spnego_log_krb5_error(kcontext, code);
+        spnego_error(NGX_ERROR);
+    }
+
     code = krb5_get_init_creds_password(kcontext, &creds, client,
                                         passwd, NULL,
                                         NULL, 0, NULL, options);
@@ -1520,6 +1901,30 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
             spnego_error(NGX_DECLINED);
         }
         spnego_error(NGX_ERROR);
+    }
+
+    /* With canonicalize in krb5.conf, the KDC can answer for another
+     * principal than the one requested. */
+    if (!krb5_principal_compare(kcontext, client, creds.client)) {
+        spnego_log_error("Kerberos error: Credentials are for another "
+                         "principal");
+        krb5_free_cred_contents(kcontext, &creds);
+        spnego_error(NGX_DECLINED);
+    }
+
+    code = ngx_http_auth_spnego_verify_basic_creds(r, kcontext, alcf, server,
+                                                   keytab, &creds);
+    if (code == KRB5_KT_NOTFOUND) {
+        spnego_log_error("Kerberos error: No key of the service in keytab %s "
+                         "to verify credentials", alcf->keytab_path);
+        krb5_free_cred_contents(kcontext, &creds);
+        spnego_error(NGX_DECLINED);
+    }
+    if (code) {
+        spnego_log_error("Kerberos error: Cannot verify credentials");
+        spnego_log_krb5_error(kcontext, code);
+        krb5_free_cred_contents(kcontext, &creds);
+        spnego_error(NGX_DECLINED);
     }
 
     if (alcf->delegate_credentials) {
@@ -1562,6 +1967,8 @@ end:
         krb5_free_principal(kcontext, client);
     if (server)
         krb5_free_principal(kcontext, server);
+    if (keytab)
+        krb5_kt_close(kcontext, keytab);
     if (options)
         krb5_get_init_creds_opt_free(kcontext, options);
 
