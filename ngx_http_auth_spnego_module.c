@@ -39,10 +39,6 @@ typedef long _off_t;
 #endif
 
 #include <gssapi/gssapi.h>
-#if !(NGX_HAVE_HEIMDAL_GSSAPI)
-/* MIT only, Heimdal declares its GSSAPI extensions in gssapi.h */
-#include <gssapi/gssapi_ext.h>
-#endif
 #include <gssapi/gssapi_krb5.h>
 #include <krb5.h>
 #include <stdbool.h>
