@@ -81,15 +81,23 @@ If you would like to authorize only a specific set of principals, you can use th
 * `auth_gss_authorized_principal_regex`: a regex to match against, e.g.
   `^.*/admin@EXAMPLE.COM$`.
 
-The remote user header in nginx can only be set by doing basic authentication.
-Thus, this module sets a bogus basic auth header which will be visible to your backend
-application. The easiest way to hide this bogus header is to add the following configuration
-to your location config:
+nginx takes `$remote_user` from the `Authorization` header and only supports
+Basic credentials there.  After a successful login, this module therefore
+replaces the header with a dummy one, containing the user name and the fixed
+password `bogus_auth_gss_passwd`.  That header is what backends see, not the
+client's Kerberos token or password.
 
-    proxy_set_header Authorization "";
+If this module has not authenticated the user but another module admits the
+request (e.g. with `satisfy any`), the client's own `Authorization` header is
+passed on unchanged.  If it is a Basic header, backends also get the password
+in it, and `$remote_user` is the user name in it, which this module has not
+verified.
 
-A future version of the module may make this behavior an option, but this should
-be a sufficient workaround for now.
+To keep the header from backends, add this to the location config (it does
+not affect `$remote_user`):
+
+    proxy_set_header Authorization "";      # for proxy_pass
+    fastcgi_param   HTTP_AUTHORIZATION "";  # for fastcgi_pass
 
 If you would like to enable GSS local name rules to rewrite usernames, you can
 specify the `auth_gss_map_to_local` option.
