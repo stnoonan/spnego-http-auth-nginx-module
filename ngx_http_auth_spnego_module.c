@@ -87,15 +87,27 @@ typedef long _off_t;
 #define spnego_error(code)                                                     \
     ret = code;                                                                \
     goto end
+/* ngx_log_debugN() is an if statement without braces in a build with
+ * --with-debug and nothing at all without it.  The wrapper makes every call
+ * a single statement in both cases. */
 #define spnego_debug0(msg)                                                     \
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg)
+    do {                                                                       \
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg);        \
+    } while (0)
 #define spnego_debug1(msg, one)                                                \
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg, one)
+    do {                                                                       \
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg, one);   \
+    } while (0)
 #define spnego_debug2(msg, one, two)                                           \
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg, one, two)
+    do {                                                                       \
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg, one,    \
+                       two);                                                   \
+    } while (0)
 #define spnego_debug3(msg, one, two, three)                                    \
-    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg, one, two,   \
-                   three)
+    do {                                                                       \
+        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0, msg, one,    \
+                       two, three);                                            \
+    } while (0)
 #define spnego_log_error(fmt, ...)                                             \
     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, fmt, ##__VA_ARGS__)
 
