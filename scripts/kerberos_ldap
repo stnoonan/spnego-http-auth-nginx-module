@@ -461,6 +461,63 @@ EOF
 	done
 }
 
+# tunnel_pass, and with it CONNECT, exists since nginx 1.31.0.
+nginx_has_tunnel_pass()
+{
+	TUNNEL_TEST_DIR="$(mktemp -d)" || die
+	cat <<EOF > "${TUNNEL_TEST_DIR}/nginx.conf" || die
+pid "${TUNNEL_TEST_DIR}/nginx.pid";
+error_log stderr;
+events {}
+http {
+	server {
+		listen 127.0.0.1:8088;
+		tunnel_pass;
+	}
+}
+EOF
+	TUNNEL_TEST_RET=0
+	TUNNEL_TEST_OUTPUT="$(nginx -t -c "${TUNNEL_TEST_DIR}/nginx.conf" 2>&1)" ||
+		TUNNEL_TEST_RET=$?
+	rm -r -- "${TUNNEL_TEST_DIR}"
+	[ "${TUNNEL_TEST_RET}" -eq 0 ] && return 0
+	case "${TUNNEL_TEST_OUTPUT}" in
+	*'unknown directive "tunnel_pass"'*)
+		return 1
+		;;
+	esac
+	printf '%s\n' "${TUNNEL_TEST_OUTPUT}"
+	die
+}
+
+if nginx_has_tunnel_pass; then
+	HAVE_TUNNEL_PASS=1
+else
+	HAVE_TUNNEL_PASS=0
+fi
+
+# $1 is the port, $2 is on or off for auth_gss_allow_basic_fallback.
+tunnel_server()
+{
+	[ "${HAVE_TUNNEL_PASS}" -eq 1 ] || return 0
+	cat <<EOF
+
+server {
+	listen 127.0.0.1:$1;
+	server_name ${TEST_HOST_FQDN};
+
+	location / {
+		auth_gss on;
+		auth_gss_realm ${KERBEROS_REALM};
+		auth_gss_keytab /etc/krb5.http.keytab;
+		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+		auth_gss_allow_basic_fallback $2;
+		tunnel_pass;
+	}
+}
+EOF
+}
+
 printf "Creating nginx test site ... "
 LOCAL_HTPASSWD="$(mktemp /tmp/spnego_local.htpasswd.XXXXXX)" || die
 trap 'rm -f "${LOCAL_HTPASSWD}"' EXIT
@@ -1850,6 +1907,8 @@ server {
 		alias /var/www/kerberos/satisfyany;
 	}
 }
+$(tunnel_server 8088 on)
+$(tunnel_server 8089 off)
 EOF
 then
 	die
@@ -2207,6 +2266,37 @@ test_path()
 			echo ""
 		fi
 	fi
+}
+
+# CONNECT through the server on port 8088: $1 describes the request, $2 is
+# the expected status of the CONNECT and the other arguments go to curl.
+test_connect()
+{
+	PORT="$1"
+	DESC="$2"
+	EXPECT="$3"
+	shift 3
+
+	printf "curl CONNECT to port %s, %s: http status (expect %s)=" \
+		"${PORT}" "${DESC}" "${EXPECT}"
+	CODE="$(curl --max-time 60 --silent -o /dev/null -w "%{http_connect}" \
+		--proxy "http://127.0.0.1:${PORT}" --proxytunnel "$@" \
+		"http://${TEST_HOST_FQDN}:8080/noauth.php")" || true
+	printf "%s ... " "${CODE}"
+	if [ "${CODE}" = "${EXPECT}" ]; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
+	fi
+}
+
+# Print an "Authorization: Negotiate" header with a new ticket for the test
+# host.  curl sends it with the first request, and noauth.php doesn't use it.
+negotiate_header()
+{
+	$CURL_NEGOTIATE -v "http://${TEST_HOST_FQDN}:8080/noauth.php" 2>&1 |
+		sed -n 's/^> \(Authorization: Negotiate [^\r]*\).*/\1/p'
 }
 
 # Basic auth with a raw credential: $2 is a printf format for the
@@ -3022,6 +3112,27 @@ test_path "to_bare_service_name/" 401 401 8086
 test_basic "to_service_name_with_realm/" 401 401 8086
 test_path "satisfyany" 401 200 8087
 test_path "bare_service_name" 401 200 8087
+# Proxy authentication isn't supported, so CONNECT is refused.  Otherwise
+# nginx would take Basic credentials and $remote_user from
+# Proxy-Authorization, which this module doesn't expect.
+if [ "${HAVE_TUNNEL_PASS}" -eq 1 ]; then
+	test_connect 8088 "no credentials" 403
+	test_connect 8088 "basic in Proxy-Authorization" 403 \
+		--proxy-basic --proxy-user "bob:${KRB_BOB_PW}"
+	# No client sends its ticket in Authorization for CONNECT, but without
+	# the check it opens the tunnel.  With Basic fallback off, a name in
+	# Proxy-Authorization then becomes $remote_user without a password check.
+	NEGOTIATE_HEADER="$(negotiate_header)"
+	[ -n "${NEGOTIATE_HEADER}" ] || die
+	test_connect 8089 "negotiate in Authorization" 403 \
+		--proxy-header "${NEGOTIATE_HEADER}"
+	NEGOTIATE_HEADER="$(negotiate_header)"
+	[ -n "${NEGOTIATE_HEADER}" ] || die
+	test_connect 8089 "negotiate in Authorization, basic in Proxy-Authorization" 403 \
+		--proxy-header "${NEGOTIATE_HEADER}" --proxy-basic --proxy-user "alice:x"
+else
+	echo "curl CONNECT (expect 403) ... SKIPPED (nginx has no tunnel_pass)"
+fi
 
 
 echo ""

@@ -112,6 +112,13 @@ location), as long as that location uses the same `auth_gss` settings.  Its
 the user gets a 401: with basic authentication fallback enabled, the browser
 prompts for a username and password.
 
+Proxy Authentication
+--------------------
+
+Proxy authentication (`Proxy-Authorization` and 407 replies) is not supported.
+nginx 1.31.0 and later use it for the CONNECT requests that `tunnel_pass`
+handles; where `auth_gss` is on, these requests are refused with a 403.
+
 Credential Delegation
 -----------------------------
 
