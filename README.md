@@ -69,10 +69,8 @@ The following options are optional but commonly needed:
 The following option should normally not be necessary:
 * `auth_gss_realm`: Kerberos realm name. In most deployments this should not
   be set — the realm is negotiated automatically and misconfiguring it is a
-  common source of authentication failures. If set, the realm is only included
-  in the nginx variable `$remote_user` if it differs from this value.
-  To override this behavior, set `auth_gss_format_full` to `on` in your
-  configuration.
+  common source of authentication failures. It does not change `$remote_user`
+  (see User names).
 
 If you would like to authorize only a specific set of principals, you can use the
 `auth_gss_authorized_principal` and/or `auth_gss_authorized_principal_regex` options
@@ -99,8 +97,41 @@ not affect `$remote_user`):
     proxy_set_header Authorization "";      # for proxy_pass
     fastcgi_param   HTTP_AUTHORIZATION "";  # for fastcgi_pass
 
-If you would like to enable GSS local name rules to rewrite usernames, you can
-specify the `auth_gss_map_to_local` option.
+User names
+----------
+
+When this module has authenticated the user, `$remote_user` is always the
+full Kerberos principal, e.g. `alice@EXAMPLE.COM`, so users with the same name
+in different realms can't be confused.  `auth_gss_authorized_principal`
+entries must therefore be full principals as well.
+
+If a backend expects short names, strip the realm with an nginx `map`.
+Anchor the pattern on your realm so that principals from other (e.g.
+trusted) realms keep theirs:
+
+    map $remote_user $short_user {
+        ~^(?<u>.+)@EXAMPLE\.COM$  $u;
+        default                   $remote_user;
+    }
+
+and pass `$short_user` instead of `$remote_user`:
+
+    location /app.php {
+        include snippets/fastcgi-php.conf;
+        fastcgi_param REMOTE_USER $short_user;
+        ...
+    }
+
+    location /app/ {
+        proxy_pass http://backend;
+        proxy_set_header X-Remote-User $short_user;
+    }
+
+`$remote_user` itself can't be changed by the configuration.  The stock
+`fastcgi_params` and `fastcgi.conf` files already pass
+`REMOTE_USER $remote_user`, and nginx sends both parameters when it is
+overridden; PHP-FPM uses the last one, so the override has to come *after*
+the `include`.  The same `map` can be used in `log_format`.
 
 Internal Redirects
 ------------------
@@ -152,15 +183,10 @@ password would be sent in plaintext.
 These options affect the operation of basic authentication:
 * `auth_gss_realm`: Kerberos realm name.  Basic authentication fallback
   requires either this to be set or a `default_realm` to be configured in
-  `krb5.conf` (the latter being the recommended approach). If this is specified,
-  the realm is only passed to the nginx variable `$remote_user` if it differs
-  from this default.  To override this behavior, set `auth_gss_format_full` to
-  `on` in your configuration.
+  `krb5.conf` (the latter being the recommended approach).
 * `auth_gss_force_realm`: Forcibly authenticate using the realm configured in
   `auth_gss_realm` or the system default realm if `auth_gss_realm` is not set.
-  This will rewrite `$remote_user` if the client provided a different realm.  If
-  `auth_gss_format_full` is not enabled, `$remote_user` will not include a realm
-  even if one was specified by the client.
+  This will rewrite `$remote_user` if the client provided a different realm.
 * The nginx core [`auth_delay`](https://nginx.org/en/docs/http/ngx_http_core_module.html#auth_delay)
   directive is honored when an incorrect username/password is provided.
 
@@ -321,3 +347,7 @@ Important changes
   Clients that can't use Negotiate no longer get a password prompt, and Basic
   logins are refused.  To keep the old behaviour, set
   `auth_gss_allow_basic_fallback on;`.
+* **Breaking change**: `$remote_user` is always the full principal
+  (`user@REALM`) and `auth_gss_authorized_principal` entries must be full
+  principals; `auth_gss_format_full` and `auth_gss_map_to_local` have been
+  removed (see User names for stripping the realm with a `map`).
