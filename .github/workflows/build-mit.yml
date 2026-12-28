@@ -75,6 +75,36 @@ jobs:
           readelf -d "$so" | grep NEEDED
           readelf -d "$so" | grep -q 'NEEDED.*\[libkrb5\.so'
 
+      - name: Build without --with-debug
+        if: ${{ !cancelled() }}
+        run: |
+          # The distribution's flags include --with-debug.  Without it,
+          # nginx's debug macros expand to nothing, which has broken the
+          # build before.
+          #
+          # Not a mktemp directory: nginx's configure writes wrong object
+          # paths if the build directory's name contains ".S", and the
+          # default tmp.XXXXXXXXXX starts with an S in one run out of 62.
+          bdir="${{ github.workspace }}/build-nodebug"
+          mkdir "$bdir"
+          cd /usr/share/nginx/src
+          . ./conf_flags
+          flags=()
+          for flag in "${NGX_CONF_FLAGS[@]}"; do
+            [ "$flag" = "--with-debug" ] || flags+=("$flag")
+          done
+          ./configure                                                         \
+            --with-cc-opt="-fPIC -pedantic -Wshadow"                          \
+            --with-ld-opt="-Wl,-z,relro"                                      \
+            "${flags[@]}"                                                     \
+            --add-dynamic-module="${{ github.workspace }}"                    \
+            --builddir="$bdir"
+          if grep -q 'define NGX_DEBUG' "$bdir/ngx_auto_config.h"; then
+            echo "This is still a build with --with-debug"
+            exit 1
+          fi
+          make -f "$bdir/Makefile" modules
+
       - name: List files in the repository and build dir
         run: |
           echo "=== Workspace: ${{ github.workspace }} ==="
