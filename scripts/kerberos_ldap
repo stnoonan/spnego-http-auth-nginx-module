@@ -461,6 +461,73 @@ EOF
 	done
 }
 
+# CONNECT and tunnel_pass need nginx 1.31.0.
+NGINX_VERSION="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')"
+[ -n "${NGINX_VERSION}" ] || die
+HAVE_CONNECT=0
+if [ "$(printf '1.31.0\n%s\n' "${NGINX_VERSION}" | sort -V | head -n 1)" = "1.31.0" ]; then
+	HAVE_CONNECT=1
+fi
+
+# $1 is the port, $2 is on or off for auth_gss_allow_basic_fallback, $3 has more
+# directives for the server.
+connect_server()
+{
+	[ "${HAVE_CONNECT}" -eq 1 ] || return 0
+	cat <<EOF
+
+server {
+	listen 127.0.0.1:$1;
+	auth_gss on;
+	auth_gss_realm ${KERBEROS_REALM};
+	auth_gss_keytab /etc/krb5.http.keytab;
+	auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+	auth_gss_allow_basic_fallback $2;
+	$3
+	add_header X-Remote-User "\$remote_user";
+
+	location / {
+		tunnel_pass 127.0.0.1:8080;
+	}
+}
+EOF
+}
+
+# / accepts the login but refuses access, and error_page leads to @second. $1 is
+# the port, $2 has the directives for @second. @second has no tunnel_pass, so a
+# tunnel opens only if @second refuses the login of / and @third accepts it.
+connect_redirect_server()
+{
+	[ "${HAVE_CONNECT}" -eq 1 ] || return 0
+	cat <<EOF
+
+server {
+	listen 127.0.0.1:$1;
+	auth_gss on;
+	auth_gss_realm ${KERBEROS_REALM};
+	auth_gss_keytab /etc/krb5.http.keytab;
+	auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+	auth_gss_allow_basic_fallback on;
+	recursive_error_pages on;
+	error_page 403 = @second;
+	add_header X-Remote-User "\$remote_user";
+
+	location / {
+		deny all;
+		tunnel_pass 127.0.0.1:8080;
+	}
+
+	location @second {
+		$2
+	}
+
+	location @third {
+		tunnel_pass 127.0.0.1:8080;
+	}
+}
+EOF
+}
+
 printf "Creating nginx test site ... "
 LOCAL_HTPASSWD="$(mktemp /tmp/spnego_local.htpasswd.XXXXXX)" || die
 trap 'rm -f "${LOCAL_HTPASSWD}"' EXIT
@@ -1850,6 +1917,11 @@ server {
 		alias /var/www/kerberos/satisfyany;
 	}
 }
+$(connect_server 8088 on)
+$(connect_server 8089 off)
+$(connect_redirect_server 8090 "auth_gss_service_name HTTP/other.${TEST_HOST_FQDN}; error_page 407 = @third;")
+$(connect_redirect_server 8091 "auth_basic second; auth_basic_user_file ${LOCAL_HTPASSWD};")
+$(connect_server 8092 off "satisfy any; auth_basic second; auth_basic_user_file ${LOCAL_HTPASSWD};")
 EOF
 then
 	die
@@ -2206,6 +2278,51 @@ test_path()
 			cat "${CURL_OUTPUT}"
 			echo ""
 		fi
+	fi
+}
+
+# CONNECT through nginx: $1 is the port, $2 describes the request, $3 is the
+# expected status, followed by $remote_user if the tunnel opens. The other
+# arguments go to curl.
+test_connect()
+{
+	PORT="$1"
+	DESC="$2"
+	EXPECT="$3"
+	shift 3
+
+	printf "curl CONNECT to port %s, %s: http status and user (expect %s)=" \
+		"${PORT}" "${DESC}" "${EXPECT}"
+	rm -f "${CURL_OUTPUT}"
+	CODE="$(curl --max-time 60 --silent --fail -o /dev/null -D "${CURL_OUTPUT}" \
+		-w "%{http_connect}" --proxytunnel \
+		--proxy "http://${TEST_HOST_FQDN}:${PORT}" "$@" \
+		"http://${TEST_HOST_FQDN}:8080/noauth.php")" ||
+		[ "${CODE}" != "200" ] || CODE="200 but no reply through the tunnel"
+	REMOTE_USER="$(sed -n 's/^X-Remote-User: \([^\r]*\).*/\1/p' "${CURL_OUTPUT}")"
+	RESULT="${CODE}${REMOTE_USER:+ ${REMOTE_USER}}"
+	printf "%s ... " "${RESULT}"
+	if [ "${RESULT}" = "${EXPECT}" ]; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
+		cat "${CURL_OUTPUT}"
+	fi
+}
+
+# Count the header lines that match $2 in the reply to the last test_connect. $1
+# is the expected number.
+test_connect_header()
+{
+	COUNT="$(grep -ci "$2" "${CURL_OUTPUT}")" || true
+	printf "that reply has %s \"%s\" (expect %s) ... " "${COUNT}" "$2" "$1"
+	if [ "${COUNT}" = "$1" ]; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
+		cat "${CURL_OUTPUT}"
 	fi
 }
 
@@ -3022,6 +3139,44 @@ test_path "to_bare_service_name/" 401 401 8086
 test_basic "to_service_name_with_realm/" 401 401 8086
 test_path "satisfyany" 401 200 8087
 test_path "bare_service_name" 401 200 8087
+if [ "${HAVE_CONNECT}" -eq 1 ]; then
+	AUTHORIZATION="$($CURL_NEGOTIATE -v "http://${TEST_HOST_FQDN}:8080/noauth.php" 2>&1 |
+		sed -n 's/^> \(Authorization: Negotiate [^\r]*\).*/\1/p')"
+	[ -n "${AUTHORIZATION}" ] || die
+	test_connect 8088 "no login" 407
+	test_connect_header 1 "^Proxy-Authenticate: Negotiate"
+	test_connect_header 1 "^Proxy-Authenticate: Basic"
+	ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
+	test_connect 8088 "login only in Authorization" 407 --proxy-header "Authorization: Basic Y2Fyb2w6eA=="
+	printf "Checking error.log for the login in the wrong header ... "
+	if tail -c "+$((ERROR_LOG_SIZE + 1))" /var/log/nginx/error.log | grep -q 'CONNECT needs the login in Proxy-Authorization'; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
+	fi
+	test_connect 8088 "incorrect basic auth" 407 --proxy-basic --proxy-user "bob:InVaLiD"
+	test_connect 8088 "basic auth" "200 bob" --proxy-basic --proxy-user "bob:${KRB_BOB_PW}"
+	test_connect 8088 "negotiate and another Authorization" "200 bob" \
+		--proxy-header "Authorization: Basic Y2Fyb2w6eA==" --proxy-negotiate --proxy-user :
+	test_connect 8088 "negotiate" "200 bob" --proxy-negotiate --proxy-user :
+	test_connect 8088 "any auth" "200 bob" --proxy-anyauth --proxy-user :
+	test_connect 8089 "basic auth without fallback" 407 --proxy-basic --proxy-user "bob:${KRB_BOB_PW}"
+	test_connect 8089 "negotiate as bob in Authorization, carol in Proxy-Authorization" 407 \
+		--proxy-header "${AUTHORIZATION}" --proxy-basic --proxy-user "carol:InVaLiD"
+	test_connect 8090 "basic auth refused after a redirect, then accepted" "200 bob" \
+		--proxy-basic --proxy-user "bob:${KRB_BOB_PW}"
+	test_connect_header 0 "^Proxy-Authenticate:"
+	test_connect 8091 "negotiate, then refused by auth_basic" 407 --proxy-negotiate --proxy-user :
+	test_connect_header 1 "^Proxy-Authenticate: Basic realm=\"second\""
+	test_connect_header 0 "Authenticate: Negotiate"
+	test_connect 8092 "satisfy any, no login" 407
+	test_connect 8092 "satisfy any, accepted by auth_basic" "200 localuser" \
+		--proxy-basic --proxy-user "localuser:localpw"
+	test_connect_header 0 "^Proxy-Authenticate:"
+else
+	echo "curl CONNECT ... SKIPPED (nginx is older than 1.31.0)"
+fi
 
 
 echo ""

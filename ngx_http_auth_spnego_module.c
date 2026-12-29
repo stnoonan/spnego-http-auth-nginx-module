@@ -73,6 +73,15 @@ typedef long _off_t;
 #define spnego_free_unparsed_name(ctx, s) krb5_free_unparsed_name(ctx, s)
 #endif
 
+/* nginx 1.31.0 added proxy authentication for CONNECT. With older versions,
+ * CONNECT is handled like any other method. */
+#ifndef ngx_http_proxy_auth
+#define ngx_http_proxy_auth(r) 0
+#define NGX_HTTP_PROXY_AUTH_REQUIRED 407
+#define proxy_authorization authorization
+#define proxy_authenticate www_authenticate
+#endif
+
 #define spnego_log_krb5_error(context, code)                                   \
     {                                                                          \
         const char *___kerror = krb5_get_error_message(context, code);         \
@@ -1025,6 +1034,40 @@ ngx_http_auth_spnego_saved_ccache(ngx_http_request_t *r) {
 }
 
 
+/* The request header with the login. For CONNECT, nginx takes $remote_user from
+ * Proxy-Authorization. */
+static ngx_table_elt_t *
+ngx_http_auth_spnego_authorization(ngx_http_request_t *r) {
+    if (ngx_http_proxy_auth(r)) {
+        return r->headers_in.proxy_authorization;
+    }
+    return r->headers_in.authorization;
+}
+
+
+/* The status that asks for a login: 407 for CONNECT, otherwise 401. */
+static ngx_uint_t
+ngx_http_auth_spnego_unauthorized(ngx_http_request_t *r) {
+    if (ngx_http_proxy_auth(r)) {
+        return NGX_HTTP_PROXY_AUTH_REQUIRED;
+    }
+    return NGX_HTTP_UNAUTHORIZED;
+}
+
+
+/* The response header that asks for a login: Proxy-Authenticate for CONNECT,
+ * otherwise WWW-Authenticate. */
+static ngx_table_elt_t **
+ngx_http_auth_spnego_challenge_header(ngx_http_request_t *r, ngx_str_t *name) {
+    if (ngx_http_proxy_auth(r)) {
+        ngx_str_set(name, "Proxy-Authenticate");
+        return &r->headers_out.proxy_authenticate;
+    }
+    ngx_str_set(name, "WWW-Authenticate");
+    return &r->headers_out.www_authenticate;
+}
+
+
 static ngx_int_t
 ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
 {
@@ -1056,10 +1099,11 @@ ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
 
-    /* After a redirect, 401 and 403 describe the destination's challenge or
-     * refusal, so they do not carry the saved login's reply token. */
+    /* After a redirect, 401 (407 for CONNECT) and 403 describe the
+     * destination's challenge or refusal, so they do not carry the saved
+     * login's reply token. */
     if (redirected) {
-        if (r->headers_out.status    == NGX_HTTP_UNAUTHORIZED
+        if (r->headers_out.status    == ngx_http_auth_spnego_unauthorized(r)
             || r->headers_out.status == NGX_HTTP_FORBIDDEN) {
             return ngx_http_next_header_filter(r);
         }
@@ -1084,20 +1128,20 @@ static ngx_int_t
 ngx_http_auth_spnego_add_www_authenticate(ngx_http_request_t *r,
                                           ngx_str_t *value, ngx_uint_t hash)
 {
+    ngx_table_elt_t **header;
     ngx_table_elt_t *h = ngx_list_push(&r->headers_out.headers);
     if (h == NULL) {
         return NGX_ERROR;
     }
 
     h->hash = hash;
+    header = ngx_http_auth_spnego_challenge_header(r, &h->key);
 #if defined(nginx_version) && nginx_version >= 1023000
-    h->next = r->headers_out.www_authenticate;
+    h->next = *header;
 #endif
-    h->key.len = sizeof("WWW-Authenticate") - 1;
-    h->key.data = (u_char *)"WWW-Authenticate";
     h->value = *value;
 
-    r->headers_out.www_authenticate = h;
+    *header = h;
     return NGX_OK;
 }
 
@@ -1214,7 +1258,7 @@ ngx_int_t ngx_http_auth_spnego_token(ngx_http_request_t *r,
     ngx_str_t decoded;
     size_t nego_sz = sizeof("Negotiate");
 
-    if (r->headers_in.authorization == NULL) {
+    if (ngx_http_auth_spnego_authorization(r) == NULL) {
         return NGX_DECLINED;
     }
 
@@ -1222,7 +1266,7 @@ ngx_int_t ngx_http_auth_spnego_token(ngx_http_request_t *r,
     if (ctx->token.len)
         return NGX_OK;
 
-    token = r->headers_in.authorization->value;
+    token = ngx_http_auth_spnego_authorization(r)->value;
 
     if (token.len < nego_sz ||
         ngx_strncasecmp(token.data, (u_char *)"Negotiate ", nego_sz) != 0) {
@@ -2160,8 +2204,7 @@ ngx_int_t ngx_http_auth_spnego_set_bogus_authorization(ngx_http_request_t *r) {
     ngx_snprintf(final.data, final.len, "Basic %V", &encoded);
 
     /* WARNING clobbering authorization header value */
-    r->headers_in.authorization->value.len = final.len;
-    r->headers_in.authorization->value.data = final.data;
+    ngx_http_auth_spnego_authorization(r)->value = final;
 
     spnego_debug0(
         "ngx_http_auth_spnego_set_bogus_authorization: bogus user set");
@@ -2852,7 +2895,7 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
 static bool
 ngx_http_auth_spnego_same_authorization(ngx_http_request_t *r,
                                         ngx_http_auth_spnego_ctx_t *ctx) {
-    ngx_table_elt_t *h = r->headers_in.authorization;
+    ngx_table_elt_t *h = ngx_http_auth_spnego_authorization(r);
 
     if (h == NULL || (h->value.len != ctx->authorization_set.len)) {
         return false;
@@ -2866,28 +2909,30 @@ ngx_http_auth_spnego_same_authorization(ngx_http_request_t *r,
 
 
 /* Remove the saved login's challenge. ngx_http_auth_spnego_restore_login
- * decides whether to keep it for a retained 401. nginx can reuse a header
- * list entry after clearing headers, so both the name and saved value must
- * match before suppressing it. */
+ * decides whether to keep it for a retained 401 or 407. nginx can reuse a
+ * header list entry after clearing headers, so both the name and saved value
+ * must match before suppressing it. */
 static void
 ngx_http_auth_spnego_clear_challenge(ngx_http_request_t *r,
                                      ngx_http_auth_spnego_ctx_t *ctx) {
     ngx_table_elt_t *h = ctx->challenge;
+    ngx_table_elt_t **header;
+    ngx_str_t name;
 
     if (h == NULL) {
         return;
     }
-    if (h->key.len       == sizeof("WWW-Authenticate") - 1
-        && ngx_strncasecmp(h->key.data, (u_char *)"WWW-Authenticate",
-                           sizeof("WWW-Authenticate") - 1) == 0
+    header = ngx_http_auth_spnego_challenge_header(r, &name);
+    if (h->key.len       == name.len
+        && ngx_strncasecmp(h->key.data, name.data, name.len) == 0
         && h->value.data == ctx->challenge_value.data
         && h->value.len  == ctx->challenge_value.len) {
         h->hash = 0;
-        if (r->headers_out.www_authenticate == h) {
+        if (*header == h) {
 #if defined(nginx_version) && nginx_version >= 1023000
-            r->headers_out.www_authenticate = h->next;
+            *header = h->next;
 #else
-            r->headers_out.www_authenticate = NULL;
+            *header = NULL;
 #endif
         }
     }
@@ -2905,11 +2950,11 @@ ngx_http_auth_spnego_unauthorized_by_satisfy(ngx_http_request_t *r,
         ngx_http_get_module_loc_conf(r, ngx_http_core_module);
 
     if (clcf->satisfy == NGX_HTTP_SATISFY_ANY) {
-        return (ctx->ret = NGX_HTTP_UNAUTHORIZED);
+        return (ctx->ret = ngx_http_auth_spnego_unauthorized(r));
     }
 
     ctx->ret = NGX_DONE;
-    ngx_http_finalize_request(r, NGX_HTTP_UNAUTHORIZED);
+    ngx_http_finalize_request(r, ngx_http_auth_spnego_unauthorized(r));
     return NGX_DONE;
 }
 
@@ -2923,6 +2968,7 @@ ngx_http_auth_spnego_challenge_again(ngx_http_request_t *r,
                                      ngx_http_auth_spnego_ctx_t *ctx,
                                      ngx_http_auth_spnego_loc_conf_t *alcf) {
     ngx_int_t ret;
+    ngx_str_t name;
 
     ngx_http_auth_spnego_clear_challenge(r, ctx);
     ngx_str_set(&r->headers_in.user, "");
@@ -2934,10 +2980,10 @@ ngx_http_auth_spnego_challenge_again(ngx_http_request_t *r,
     if (ret == NGX_ERROR) {
         return (ctx->ret = NGX_HTTP_INTERNAL_SERVER_ERROR);
     }
-    ctx->challenge = r->headers_out.www_authenticate;
+    ctx->challenge = *ngx_http_auth_spnego_challenge_header(r, &name);
     ctx->challenge_value = ctx->challenge->value;
     if (alcf->allow_basic) {
-        return (ctx->ret = NGX_HTTP_UNAUTHORIZED);
+        return (ctx->ret = ngx_http_auth_spnego_unauthorized(r));
     }
     return ngx_http_auth_spnego_unauthorized_by_satisfy(r, ctx);
 }
@@ -2977,7 +3023,7 @@ ngx_http_auth_spnego_save_login(ngx_http_request_t *r,
     ngx_pool_cleanup_t *cln;
     ngx_str_t authorization_set;
 
-    authorization_set = r->headers_in.authorization->value;
+    authorization_set = ngx_http_auth_spnego_authorization(r)->value;
     authorization_set.data = ngx_pstrdup(r->pool, &authorization_set);
     if (authorization_set.data == NULL) {
         return NGX_ERROR;
@@ -3029,7 +3075,7 @@ ngx_http_auth_spnego_basic_handler(ngx_http_request_t *r,
             return (ctx->ret = NGX_HTTP_INTERNAL_SERVER_ERROR);
         }
 
-        return (ctx->ret = NGX_HTTP_UNAUTHORIZED);
+        return (ctx->ret = ngx_http_auth_spnego_unauthorized(r));
     }
 
     if (ngx_http_auth_spnego_save_and_authorize(r, ctx, alcf) != NGX_OK) {
@@ -3178,7 +3224,7 @@ static ngx_int_t
 ngx_http_auth_spnego_restore_login(ngx_http_request_t *r,
                                    ngx_http_auth_spnego_ctx_t *ctx,
                                    ngx_http_auth_spnego_loc_conf_t *alcf) {
-    if (r->err_status != NGX_HTTP_UNAUTHORIZED) {
+    if (r->err_status != ngx_http_auth_spnego_unauthorized(r)) {
         ngx_http_auth_spnego_clear_challenge(r, ctx);
     }
     ctx->redirected = 1;
@@ -3196,7 +3242,7 @@ ngx_http_auth_spnego_restore_login(ngx_http_request_t *r,
     if (ctx == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-    if (r->headers_in.authorization == NULL) {
+    if (ngx_http_auth_spnego_authorization(r) == NULL) {
         return ngx_http_auth_spnego_authenticate(r, ctx, alcf, false);
     }
     return ngx_http_auth_spnego_authenticate(r, ctx, alcf, alcf->allow_basic);
@@ -3211,6 +3257,13 @@ static ngx_int_t ngx_http_auth_spnego_handler(ngx_http_request_t *r) {
 
     if (alcf->protect == 0) {
         return NGX_DECLINED;
+    }
+
+    if (ngx_http_proxy_auth(r)
+        && r->headers_in.authorization != NULL
+        && r->headers_in.proxy_authorization == NULL) {
+        spnego_log_error("CONNECT needs the login in Proxy-Authorization, "
+                         "not in Authorization");
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_auth_spnego_module);
