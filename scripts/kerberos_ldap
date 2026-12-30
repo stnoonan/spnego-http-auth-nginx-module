@@ -2213,24 +2213,6 @@ test_path()
 	fi
 }
 
-# Check whether error.log has a line that matches $2 after byte
-# ${ERROR_LOG_SIZE}. $1 is present or absent.
-test_error_log()
-{
-	printf "Checking that \"%s\" is %s in error.log ... " "$(printf "%s" "$2" | cat -v)" "$1"
-	ERROR_LOG_NEW="$(tail -c "+$((ERROR_LOG_SIZE + 1))" /var/log/nginx/error.log)" || die
-	FOUND=absent
-	if printf "%s\n" "${ERROR_LOG_NEW}" | grep -q "$2"; then
-		FOUND=present
-	fi
-	if [ "${FOUND}" = "$1" ]; then
-		echo "OK"
-	else
-		EX=1
-		echo "FAILED"
-	fi
-}
-
 # Basic auth with a raw credential: $2 is a printf format for the
 # "user:password" bytes (\\000 is a NUL byte).
 test_basic_raw()
@@ -2340,6 +2322,24 @@ test_https_path()
 			cat "${CURL_OUTPUT}"
 			echo ""
 		fi
+	fi
+}
+
+# Check whether error.log has a line that matches $2 after byte
+# ${ERROR_LOG_SIZE}. $1 is present or absent.
+test_error_log()
+{
+	printf "Checking that \"%s\" is %s in error.log ... " "$(printf "%s" "$2" | cat -v)" "$1"
+	ERROR_LOG_NEW="$(tail -c "+$((ERROR_LOG_SIZE + 1))" /var/log/nginx/error.log)" || die
+	FOUND=absent
+	if printf "%s\n" "${ERROR_LOG_NEW}" | grep -q "$2"; then
+		FOUND=present
+	fi
+	if [ "${FOUND}" = "$1" ]; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
 	fi
 }
 
