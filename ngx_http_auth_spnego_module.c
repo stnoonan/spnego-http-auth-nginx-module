@@ -3213,6 +3213,16 @@ static ngx_int_t ngx_http_auth_spnego_handler(ngx_http_request_t *r) {
         return NGX_DECLINED;
     }
 
+#ifdef ngx_http_proxy_auth
+    /* For these requests (CONNECT, since nginx 1.31.0), nginx takes Basic
+     * credentials and $remote_user from Proxy-Authorization and expects a 407
+     * challenge.  This module only handles Authorization and 401. */
+    if (ngx_http_proxy_auth(r)) {
+        spnego_log_error("auth_gss doesn't support proxy authentication");
+        return NGX_HTTP_FORBIDDEN;
+    }
+#endif
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_auth_spnego_module);
     if (ctx == NULL) {
         ctx = ngx_http_auth_spnego_get_ctx(r);
