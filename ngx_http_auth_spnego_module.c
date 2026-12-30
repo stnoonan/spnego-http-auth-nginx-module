@@ -78,10 +78,13 @@ typedef long _off_t;
         const char *___kerror = krb5_get_error_message(context, code);         \
         /* Heimdal returns NULL when out of memory. %s can't print NULL. */    \
         if (___kerror != NULL) {                                               \
-            spnego_debug2("Kerberos error: %d, %s", code, ___kerror);          \
+            /* The client can put a line break in the realm, so only log the   \
+             * text up to there. */                                            \
+            spnego_log_error("Kerberos error: %d, %*s", code,                  \
+                             strcspn(___kerror, "\r\n"), ___kerror);           \
             krb5_free_error_message(context, ___kerror);                       \
         } else {                                                               \
-            spnego_debug1("Kerberos error: %d", code);                         \
+            spnego_log_error("Kerberos error: %d", code);                      \
         }                                                                      \
     }
 #define spnego_error(code)                                                     \
@@ -1226,6 +1229,20 @@ ngx_int_t ngx_http_auth_spnego_token(ngx_http_request_t *r,
 
     if (token.len < nego_sz ||
         ngx_strncasecmp(token.data, (u_char *)"Negotiate ", nego_sz) != 0) {
+        ngx_http_auth_spnego_loc_conf_t *alcf =
+            ngx_http_get_module_loc_conf(r, ngx_http_auth_spnego_module);
+        ngx_http_core_loc_conf_t *clcf =
+            ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+        /* With "satisfy any", the login can be for nginx's auth_basic.
+         * That's not an error. */
+        if (!alcf->allow_basic && clcf->satisfy == NGX_HTTP_SATISFY_ALL &&
+            token.len >= sizeof("Basic ") - 1 &&
+            ngx_strncasecmp(token.data, (u_char *)"Basic ",
+                            sizeof("Basic ") - 1) == 0) {
+            spnego_log_error("Basic credentials sent, but "
+                             "auth_gss_allow_basic_fallback is off");
+        }
         return NGX_DECLINED;
     }
 
@@ -1249,6 +1266,11 @@ ngx_int_t ngx_http_auth_spnego_token(ngx_http_request_t *r,
 
     if (ngx_decode_base64(&decoded, &token) != NGX_OK) {
         return NGX_DECLINED;
+    }
+
+    if (decoded.len >= sizeof("NTLMSSP") &&
+        ngx_memcmp(decoded.data, "NTLMSSP", sizeof("NTLMSSP")) == 0) {
+        spnego_log_error("Detected unsupported mechanism: NTLM");
     }
 
     ctx->token.len = decoded.len;
@@ -1359,7 +1381,7 @@ ngx_http_auth_spnego_store_delegated_creds(ngx_http_request_t *r,
     bool ccname_owned_by_cleanup = false;
 
     if (!delegated_creds.data) {
-        spnego_log_error(
+        spnego_debug0(
             "ngx_http_auth_spnego_store_delegated_creds() NULL credentials");
         goto done;
     }
@@ -1723,9 +1745,15 @@ static krb5_error_code ngx_http_auth_spnego_check_ticket(
         major_status = gss_accept_sec_context(
             &minor_status, &accept_context, acceptor, &token,
             GSS_C_NO_CHANNEL_BINDINGS, NULL, NULL, &reply, NULL, NULL, NULL);
-    if (major_status != GSS_S_COMPLETE)
-        spnego_debug1("%s", get_gss_error(r->pool, major_status, minor_status,
-                                          "Basic credentials not accepted"));
+    if (major_status != GSS_S_COMPLETE) {
+        const char *reason = get_gss_error(r->pool, major_status, minor_status,
+                                           "Basic credentials not accepted");
+        spnego_debug1("%s", reason);
+        /* This principal failed, but the next one in the keytab can still
+         * work. Save the reason for now. The caller logs it if all of them
+         * fail. */
+        krb5_set_error_message(kcontext, KRB5KRB_ERR_GENERIC, "%s", reason);
+    }
 
     gss_release_buffer(&minor_status2, &token);
     gss_release_buffer(&minor_status2, &reply);
@@ -1842,6 +1870,7 @@ ngx_int_t ngx_http_auth_spnego_basic(ngx_http_request_t *r,
     code = krb5_init_context(&kcontext);
     if (code) {
         spnego_log_error("Kerberos error: Cannot initialize kerberos context");
+        spnego_log_krb5_error(kcontext, code);
         return NGX_ERROR;
     }
 
@@ -2204,8 +2233,12 @@ static krb5_error_code ngx_http_auth_spnego_verify_server_credentials(
     memset(&creds, 0, sizeof(creds));
 
     if ((kerr = krb5_cc_get_principal(kcontext, ccache, &principal))) {
-        spnego_log_error("Kerberos error: Cannot get principal from ccache");
-        spnego_log_krb5_error(kcontext, kerr);
+        /* On the first login, the ccache doesn't exist yet. The caller
+         * creates it. */
+        if (kerr != KRB5_FCC_NOFILE) {
+            spnego_log_error("Kerberos error: Cannot get principal from ccache");
+            spnego_log_krb5_error(kcontext, kerr);
+        }
         goto done;
     }
 
@@ -2643,13 +2676,17 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
         &ret_flags, NULL, &delegated_creds);
 
     if (GSS_ERROR(major_status)) {
-        spnego_debug1("%s", get_gss_error(r->pool, major_status, minor_status,
-                                          "gss_accept_sec_context() failed"));
+        const char *reason = get_gss_error(r->pool, major_status, minor_status,
+                                           "gss_accept_sec_context() failed");
+        /* The client can put a carriage return in the names in its ticket,
+         * and MIT doesn't escape it. Some programs would show one log
+         * message as two lines. */
+        spnego_log_error("%*s", strcspn(reason, "\r\n"), reason);
         spnego_error(NGX_DECLINED);
     }
 
     if (major_status & GSS_S_CONTINUE_NEEDED) {
-        spnego_debug0("only one authentication iteration allowed");
+        spnego_log_error("only one authentication iteration allowed");
         spnego_error(NGX_DECLINED);
     }
 
@@ -2943,6 +2980,24 @@ ngx_http_auth_spnego_challenge_again(ngx_http_request_t *r,
 }
 
 
+/* The user logged in, but is not allowed here. With "satisfy any", another
+ * rule such as "allow" can still let the user in, so only log an error with
+ * "satisfy all". */
+static ngx_int_t
+ngx_http_auth_spnego_user_not_authorized(ngx_http_request_t *r,
+                                         ngx_http_auth_spnego_ctx_t *ctx) {
+    ngx_http_core_loc_conf_t *clcf =
+        ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (clcf->satisfy == NGX_HTTP_SATISFY_ALL) {
+        spnego_log_error("User not authorized: %V", &r->headers_in.user);
+    } else {
+        spnego_debug0("User not authorized");
+    }
+    return (ctx->ret = NGX_HTTP_FORBIDDEN);
+}
+
+
 /* A saved login survives a refusal so an error_page destination can accept
  * it. Its result must still describe this location, to withhold credentials
  * and the reply token when this location refuses access. */
@@ -2951,14 +3006,21 @@ ngx_http_auth_spnego_reuse_login(ngx_http_request_t *r,
                                  ngx_http_auth_spnego_ctx_t *ctx,
                                  ngx_http_auth_spnego_loc_conf_t *alcf) {
     if (!ngx_http_auth_spnego_same_auth(ctx, alcf)) {
-        spnego_debug0("Authenticated under a different configuration");
+        ngx_http_core_loc_conf_t *clcf =
+            ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+        /* With "satisfy any", another rule can still let the user in. */
+        if (clcf->satisfy == NGX_HTTP_SATISFY_ALL) {
+            spnego_log_error("Authenticated under a different configuration");
+        } else {
+            spnego_debug0("Authenticated under a different configuration");
+        }
         return ngx_http_auth_spnego_challenge_again(r, ctx, alcf);
     }
 
     r->headers_in.user = ctx->user;
     if (!ngx_spnego_authorized_principal(r, &r->headers_in.user, alcf)) {
-        spnego_debug0("User not authorized");
-        return (ctx->ret = NGX_HTTP_FORBIDDEN);
+        return ngx_http_auth_spnego_user_not_authorized(r, ctx);
     }
     ctx->head = 0;
     ctx->uri_changes = r->uri_changes;
@@ -3008,8 +3070,7 @@ ngx_http_auth_spnego_save_and_authorize(ngx_http_request_t *r,
     }
     if (!ngx_spnego_authorized_principal(r, &r->headers_in.user,
                                          alcf)) {
-        spnego_debug0("User not authorized");
-        return (ctx->ret = NGX_HTTP_FORBIDDEN);
+        return ngx_http_auth_spnego_user_not_authorized(r, ctx);
     }
     return NGX_OK;
 }
