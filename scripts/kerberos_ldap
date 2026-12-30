@@ -639,6 +639,7 @@ server {
 		auth_gss_keytab /etc/krb5.http.keytab;
 		auth_gss_service_name HTTP/${TEST_HOST_FQDN};
 		auth_gss_allow_basic_fallback on;
+		auth_gss_authorized_principal alice@${KERBEROS_REALM};
 		alias /var/www/kerberos/satisfyany;
 	}
 
@@ -915,6 +916,9 @@ $(delegation_settings alice)
 		auth_gss_format_full on;
 		auth_gss_delegate_credentials on;
 		index /delegate_copy_ok/check;
+		location = /delegate_copy_ok/static {
+			alias /var/www/kerberos/satisfyany;
+		}
 		location /delegate_copy_ok/header/ {
 			index /header_bob_basic.php;
 		}
@@ -2209,6 +2213,24 @@ test_path()
 	fi
 }
 
+# Check whether error.log has a line that matches $2 after byte
+# ${ERROR_LOG_SIZE}. $1 is present or absent.
+test_error_log()
+{
+	printf "Checking that \"%s\" is %s in error.log ... " "$(printf "%s" "$2" | cat -v)" "$1"
+	ERROR_LOG_NEW="$(tail -c "+$((ERROR_LOG_SIZE + 1))" /var/log/nginx/error.log)" || die
+	FOUND=absent
+	if printf "%s\n" "${ERROR_LOG_NEW}" | grep -q "$2"; then
+		FOUND=present
+	fi
+	if [ "${FOUND}" = "$1" ]; then
+		echo "OK"
+	else
+		EX=1
+		echo "FAILED"
+	fi
+}
+
 # Basic auth with a raw credential: $2 is a printf format for the
 # "user:password" bytes (\\000 is a NUL byte).
 test_basic_raw()
@@ -2492,7 +2514,7 @@ test_invalid_negotiate()
 	rm -f "${CURL_OUTPUT}"
 	TMPHEADERS="$(mktemp)" || die
 	RC=0
-	CODE="$($CURL_NONEGOTIATE -D "${TMPHEADERS}" -H "Authorization: Negotiate AAAA" -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || RC=$?
+	CODE="$($CURL_NONEGOTIATE -D "${TMPHEADERS}" -H "Authorization: Negotiate ${3:-AAAA}" -w "%{http_code}" "http://${TEST_HOST_FQDN}:8080/${SUBURL}")" || RC=$?
 	printf "%s ... " "${CODE}"
 	if curl_status_ok "$CODE" "$RC" "${EXPECT}"; then
 		if [ "${EXPECT}" = "200" ] && grep -qi '^WWW-Authenticate:' "${TMPHEADERS}"; then
@@ -2724,15 +2746,33 @@ printf "add_entry -password -p HTTP/%s@%s -k %s -e aes256-cts-hmac-sha1-96\n%s\n
 chown root:www-data /etc/krb5.http.keytab || die
 chmod 0640 /etc/krb5.http.keytab || die
 echo "OK"
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 test_basic "fallback.php" 401 401
+test_error_log present 'Kerberos error: [0-9-]*, Basic credentials not accepted: '
 test_basic "fallback_service.php" 401 401
 test_basic "fallback_default.php" 401 401
+kinit -kt krb5.alice.keytab alice || die
+printf "Sending a ticket with a carriage return in its service name ... "
+TOKEN="$($CURL_NEGOTIATE -v "http://${TEST_HOST_FQDN}:8080/fallback_default.php" 2>&1 |
+	sed -n 's/^> Authorization: Negotiate \([A-Za-z0-9+\/=]*\).*/\1/p' |
+	base64 -d | sed 's/HTTP/H\rTP/' | base64 -w0)"
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
+$CURL_NONEGOTIATE -H "Authorization: Negotiate ${TOKEN}" \
+	"http://${TEST_HOST_FQDN}:8080/fallback_default.php" || true
+echo "OK"
+test_error_log present 'gss_accept_sec_context() failed: '
+test_error_log absent "$(printf '\r')"
+kdestroy -q || die
 
 printf "Adding an unrelated principal to the wrong-key keytab ... "
 printf "read_kt krb5.alice.keytab\nwrite_kt %s\n" "/etc/krb5.http.keytab" | ktutil > /dev/null || die
 echo "OK"
 # The configured service principal fails, then the next key verifies.
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 test_basic "fallback_default.php" 401 200
+# The reason for the incorrect password is logged, the key that failed is not.
+test_error_log present 'Kerberos error: [0-9-]*, [A-Z]'
+test_error_log absent 'Basic credentials not accepted'
 
 printf "Restoring HTTP keytab ... "
 mv /etc/krb5.http.keytab.save /etc/krb5.http.keytab || die
@@ -2782,17 +2822,31 @@ fi
 test_basic "fallback.php" 401 200
 test_path "service_name_with_realm" 401 200
 test_basic "service_name_with_realm" 401 200
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 test_path "fallback.php" 401 403
+test_error_log present "User not authorized: alice@${KERBEROS_REALM}"
+test_invalid_negotiate "fallback.php" 401 "$(printf 'NTLMSSP\000\001\000\000\000' | base64)"
+test_error_log present 'Detected unsupported mechanism: NTLM'
+# This token offers NTLM before Kerberos, so the server asks for a second token.
+test_invalid_negotiate "fallback.php" 401 "YCwGBisGAQUFAqAiMCCgGTAXBgorBgEEAYI3AgIKBgkqhkiG9xIBAgKiAwQBeA=="
+test_error_log present 'only one authentication iteration allowed'
 test_path "noauth.php" 200 200
 test_path "auth.php" 401 200
+test_local_basic "auth.php" "bob" "${KRB_BOB_PW}" 401
+test_error_log present 'Basic credentials sent, but auth_gss_allow_basic_fallback is off'
 test_path "delegate.php" 401 200
 test_ldapwhoami "alice"
 test_path "satisfyany_allow" 200 200
 test_path "satisfyany_basic" 401 200
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 test_local_basic "satisfyany_basic" "localuser" "wrongpw" 401
 test_local_basic "satisfyany_basic" "localuser" "localpw" 200
 test_invalid_negotiate "satisfyany_invalid_neg_deny" 401
+test_error_log present 'gss_accept_sec_context() failed: *[A-Z]'
 test_invalid_negotiate "satisfyany_invalid_neg" 200
+test_local_basic "satisfyany_invalid_neg" "bob" "${KRB_BOB_PW}" 200
+# With satisfy any, auth_basic or allow can still accept the request.
+test_error_log absent 'Basic credentials sent\|User not authorized'
 
 TMPHEADERS="$(mktemp)" || die
 printf "curl satisfyall_error, no negotiate: 401 with Negotiate and the error page ... "
@@ -2881,6 +2935,10 @@ test_basic "delegate_copy_ok/" 401 200
 test_ldapwhoami "bob"
 test_path "delegate_chain/header/" 401 200
 test_basic "delegate_copy_ok/header/" 401 200
+# A login without delegation is not an error.
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
+test_path "delegate_copy_ok/static" 401 200
+test_error_log absent 'credentials'
 (
 	CURL_NEGOTIATE="${CURL_NEGOTIATE} --delegation always"
 	test_path "delegate_copy_ok/" 401 200
@@ -2903,6 +2961,7 @@ else
 	echo "challenge cleanup preserves Location ... FAILED"
 fi
 rm -f "${TMPHEADERS}"
+test_error_log absent 'Authenticated under a different configuration'
 test_path "delegate_public/" 401 200
 test_ldapwhoami "alice"
 test_ccache_header "delegate_clear_public/" '^X-Ccache: FILE:[^[:space:]]+$'
@@ -2948,7 +3007,9 @@ test_basic "redirect/header-wrong/" 401 401
 test_path "redirect/header-wrong-negotiate/" 401 401
 test_path "redirect/header-clear-then/" 401 200
 test_path "redirect/header-bogus/" 401 401
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 test_basic "redirect/basic-to-nobasic/" 401 401
+test_error_log present 'Authenticated under a different configuration'
 test_path "redirect/error/missing.html" 401 404
 printf "curl redirect/error/missing.html, /auth.php served ... "
 if grep -Fx "Authenticated as alice@${KERBEROS_REALM}" "${CURL_OUTPUT}" > /dev/null; then
@@ -2959,7 +3020,12 @@ else
 fi
 test_redirect_token "redirect/error/missing.html" 404
 test_path "redirect/regex-ok/" 401 200
+ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 test_path "redirect/regex-refused/" 401 403
+test_error_log present "User not authorized: alice@${KERBEROS_REALM}"
+test_basic_raw "fallback.php" "bob@OTHER\\nREALM:${KRB_BOB_PW}" 401
+test_error_log present 'Kerberos error: [0-9-]*, .*OTHER'
+test_error_log absent '^REALM'
 test_basic_raw "nul_regex.php" "bob:${KRB_BOB_PW}" 403
 test_basic_raw "nul_regex.php" "bob\\000/admin@${KERBEROS_REALM}:${KRB_BOB_PW}" 401
 test_basic_raw "nul_regex_short.php" "bob:${KRB_BOB_PW}" 403
@@ -3122,6 +3188,7 @@ echo "OK"
 ERROR_LOG_SIZE="$(wc -c < /var/log/nginx/error.log)" || die
 test_path "delegate.php" 401 200
 test_ldapwhoami "alice"
+test_error_log absent 'Kerberos error'
 
 printf "Checking error.log for worker exits after reload ... "
 # Allow the master to log a worker exit after curl sees a closed connection.
