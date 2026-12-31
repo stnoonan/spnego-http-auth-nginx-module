@@ -311,6 +311,10 @@ Help
 If you're unable to figure things out, please feel free to open an
 issue on Github and I'll do my best to help you.
 
+### Optional Kerberos session cookies
+
+See [SESSION_AUTH.md](SESSION_AUTH.md) for the opt-in session directives,
+configuration constraints, security properties, deployment and test procedure.
 
 Important changes
 -----------------
