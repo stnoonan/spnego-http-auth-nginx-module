@@ -66,6 +66,9 @@ The following options are optional but commonly needed:
   record, not the CNAME alias — Kerberos clients typically resolve CNAMEs
   before requesting a service ticket.
 
+For optional cookie-based session authentication after the initial Negotiate
+exchange, see [Optional Kerberos session authentication](#optional-kerberos-session-authentication).
+
 The following option should normally not be necessary:
 * `auth_gss_realm`: Kerberos realm name. In most deployments this should not
   be set — the realm is negotiated automatically and misconfiguring it is a
@@ -168,7 +171,8 @@ These options affect the operation of basic authentication:
 Optional Authentication
 -----------------------
 
-The SPNEGO protocol always begins with a 401 challenge from the server.
+Without an existing valid authentication session, SPNEGO typically begins
+with a 401 challenge from the server.
 Clients that lack Kerberos support, or choose not to authenticate, will
 stop at that 401 and never make a second request.  The nginx
 [`error_page`](https://nginx.org/en/docs/http/ngx_http_core_module.html#error_page)
@@ -194,6 +198,109 @@ authenticated requests.  The backend receives the request with
 Placing `error_page 401 @unauthenticated` in the `server` block rather
 than in individual `location` blocks causes it to apply to all locations
 that do not override it.
+
+
+Optional Kerberos session authentication
+----------------------------------------
+
+Session authentication is an **opt-in feature, disabled by default**.
+Existing configurations continue to use the original SPNEGO authentication
+workflow unless sessions are explicitly enabled.
+
+### Motivation
+
+Without session authentication, browsers may repeat the HTTP 401/Negotiate
+challenge and Kerberos authentication exchange for each protected request
+(see [issue #119](https://github.com/stnoonan/spnego-http-auth-nginx-module/issues/119)).
+This can add significant latency to applications that issue multiple AJAX
+requests, even when upstream application processing is fast. It also
+repeats client-side and server-side authentication work unnecessarily.
+
+After a successful Kerberos authentication, the module can issue an
+encrypted and integrity-protected session cookie. Subsequent requests with
+a valid cookie and no explicit Authorization header can reuse the
+authenticated identity without another Negotiate exchange. There is no
+server-side session database, shared-memory cache or additional runtime
+library dependency. The feature is implemented entirely within the module;
+no nginx core changes are required.
+
+The implementation has been deployed and tested in a production environment
+using nginx 1.20.1, Active Directory Kerberos and Chromium-based browsers.
+Access logs verified successful cookie authentication without repeated 401
+challenges or Negotiate headers, including concurrent users, AJAX requests
+and automatic reauthentication after session expiry. A substantial
+improvement in perceived application responsiveness was observed. Actual
+performance gains depend on the application, client and network.
+
+### Enabling sessions
+
+Build and install a version of this module that includes session support.
+For a dynamic module, use nginx sources and compatible build options
+matching the installed nginx binary; there is no need to replace that
+binary. See [SESSION_AUTH.md](SESSION_AUTH.md) for build, installation and
+rollback instructions.
+
+1. Generate a dedicated session encryption key once, as root (or with the
+   appropriate nginx master privileges), in a protected directory:
+
+   ```sh
+   (umask 077; set -o noclobber; openssl rand 32 > /etc/nginx/spnego-session.key)
+   ```
+
+   The key must contain exactly 32 random binary bytes, be a regular
+   non-symlink file owned by root or the nginx master's effective user,
+   and have no group or other access. Keep the key stable across reloads
+   and restarts. Do not use the Kerberos keytab as the session key.
+
+2. Add the following directives to the existing HTTPS Kerberos
+   `server` block (or the protected location):
+
+   ```nginx
+   auth_gss_use_sessions on;
+   auth_gss_session_key_file /etc/nginx/spnego-session.key;
+   auth_gss_session_timeout 1h;
+   ```
+
+   Retain the existing Kerberos configuration, including `auth_gss on;`,
+   the keytab, an explicit `server_name` and an explicit service name
+   (e.g. `auth_gss_service_name HTTP/app.example.test;`).
+   The Kerberos realm must be configured or available from `krb5.conf`.
+   Session mode requires an actual TLS connection to nginx, MIT Kerberos
+   with RFC 8009 AES256-CTS-HMAC-SHA384-192 support, and a Unix nginx SSL
+   or `--with-compat` build. The following settings must be off in
+   session-enabled protected locations (their defaults):
+
+   ```nginx
+   auth_gss_allow_basic_fallback off;
+   auth_gss_delegate_credentials off;
+   auth_gss_constrained_delegation off;
+   auth_gss_channel_binding off;
+   ```
+
+3. Validate the configuration with `nginx -t`. Restart nginx when first
+   deploying the new module binary; for later configuration-only changes,
+   an nginx reload is sufficient.
+
+The default session timeout is one hour. It can be configured from `1s`
+to `24h`, subject to the remaining GSS context lifetime. This is a fixed
+maximum lifetime, not a sliding idle timeout. When a cookie expires or is
+invalid, the client returns to the normal Negotiate authentication flow.
+
+The session cookie (`__Host-spnego-session`) is host-only and uses Secure,
+HttpOnly and SameSite=Lax attributes. The mapped identity remains available
+in `$remote_user`, including on cookie-authenticated requests. Cookie
+authentication does not synthesize a Basic Authorization header; upstream
+applications must use the trusted authenticated identity rather than
+depend on that header.
+
+A session cookie is a bearer credential: a stolen valid cookie may be
+replayed until expiry, and directory account disablement does not
+immediately revoke existing cookies. Choose an appropriate session lifetime,
+keep TLS early data disabled, and protect the session key. Replacing that
+key and restarting nginx invalidates existing sessions.
+
+For full configuration constraints, security considerations, authentication
+behavior, and integration tests, see [SESSION_AUTH.md](SESSION_AUTH.md).
 
 
 Channel Bindings
@@ -310,7 +417,6 @@ Help
 
 If you're unable to figure things out, please feel free to open an
 issue on Github and I'll do my best to help you.
-
 
 Important changes
 -----------------

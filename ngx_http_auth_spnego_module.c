@@ -54,6 +54,24 @@ typedef long _off_t;
 #define SHM_ZONE_NAME "shm_zone"
 #define RENEWAL_TIME 60
 
+/* Session support uses the existing MIT Kerberos crypto dependency.
+ * NGX_COMPAT includes the SSL connection pointer in a dynamic module built
+ * without --with-http_ssl_module, as in the AlmaLinux module build. */
+#if (NGX_HAVE_MIT_GSSAPI && (NGX_SSL || NGX_COMPAT) && !NGX_WIN32) \
+    && defined(ENCTYPE_AES256_CTS_HMAC_SHA384_192)
+#define SPNEGO_HAVE_SESSIONS 1
+#define SPNEGO_SESSION_KEY_SIZE 32
+#define SPNEGO_SESSION_ENCTYPE ENCTYPE_AES256_CTS_HMAC_SHA384_192
+#define SPNEGO_SESSION_USAGE KRB5_KEYUSAGE_APP_DATA_ENCRYPT
+#define SPNEGO_SESSION_COOKIE "__Host-spnego-session"
+#define SPNEGO_SESSION_MAGIC "NGXSPNEGO1"
+#define SPNEGO_SESSION_MAX_USER 512
+#define SPNEGO_SESSION_MAX_SCOPE 1024
+#define SPNEGO_SESSION_MAX_HOST 255
+#define SPNEGO_SESSION_MAX_WIRE 2048
+#define SPNEGO_SESSION_MAX_AGE 86400
+#endif
+
 /* Values for the auth_gss_channel_binding directive. */
 #define NGX_HTTP_AUTH_SPNEGO_CB_OFF       0
 #define NGX_HTTP_AUTH_SPNEGO_CB_SERVER_EP 1
@@ -193,6 +211,10 @@ typedef struct {
     ngx_str_t user;              /* authenticated username */
     ngx_str_t authorization_set; /* copy of the header value after login */
     ngx_str_t ccache;            /* delegated cache name, kept across refusals */
+    ngx_flag_t session_authenticated; /* login came from a validated cookie */
+    ngx_str_t session_cookie;     /* original cookie bytes for redirect checks */
+    uint64_t session_issued;
+    uint64_t session_expires;     /* fixed expiry, bounded by GSS lifetime */
     ngx_uint_t redirected;       /* the saved login reached another access check */
     ngx_uint_t uri_changes;      /* r->uri_changes when saved or last reused */
     ngx_table_elt_t *challenge;  /* challenge kept across redirects */
@@ -224,6 +246,13 @@ typedef struct ngx_http_auth_spnego_loc_conf_s {
     ngx_flag_t delegate_credentials;  /* enable credential delegation */
     ngx_flag_t constrained_delegation; /* use S4U2Proxy constrained delegation */
     ngx_uint_t channel_binding;       /* NGX_HTTP_AUTH_SPNEGO_CB_* */
+    ngx_flag_t use_sessions;           /* opt-in Kerberos session cookies */
+    ngx_str_t session_key_file;        /* dedicated 32-byte random key */
+    time_t session_timeout;
+#if (SPNEGO_HAVE_SESSIONS)
+    u_char *session_key;
+    ngx_str_t session_scope;           /* authentication configuration binding */
+#endif
 } ngx_http_auth_spnego_loc_conf_t;
 
 static void ngx_http_auth_spnego_strip_realm(ngx_http_request_t *,
@@ -238,6 +267,14 @@ static ngx_http_auth_spnego_ctx_t *
 ngx_http_auth_spnego_saved_ccache(ngx_http_request_t *);
 static bool ngx_spnego_authorized_principal(ngx_http_request_t *, ngx_str_t *,
                                             ngx_http_auth_spnego_loc_conf_t *);
+
+#if (SPNEGO_HAVE_SESSIONS)
+static void ngx_http_auth_spnego_issue_session(ngx_http_request_t *,
+    ngx_http_auth_spnego_ctx_t *, ngx_http_auth_spnego_loc_conf_t *);
+static ngx_int_t ngx_http_auth_spnego_find_session(ngx_http_request_t *,
+                                                   ngx_str_t *);
+static void ngx_http_auth_spnego_session_exit_process(ngx_cycle_t *);
+#endif
 
 #define SPNEGO_NGX_CONF_FLAGS                                                  \
     NGX_HTTP_MAIN_CONF                                                         \
@@ -319,6 +356,22 @@ static ngx_command_t ngx_http_auth_spnego_commands[] = {
      offsetof(ngx_http_auth_spnego_loc_conf_t, channel_binding),
      (void *) &ngx_http_auth_spnego_cb},
 
+    {ngx_string("auth_gss_use_sessions"), SPNEGO_NGX_CONF_FLAGS,
+     ngx_conf_set_flag_slot, NGX_HTTP_LOC_CONF_OFFSET,
+     offsetof(ngx_http_auth_spnego_loc_conf_t, use_sessions), NULL},
+
+    {ngx_string("auth_gss_session_key_file"),
+     NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF
+         | NGX_CONF_TAKE1,
+     ngx_conf_set_str_slot, NGX_HTTP_LOC_CONF_OFFSET,
+     offsetof(ngx_http_auth_spnego_loc_conf_t, session_key_file), NULL},
+
+    {ngx_string("auth_gss_session_timeout"),
+     NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF
+         | NGX_CONF_TAKE1,
+     ngx_conf_set_sec_slot, NGX_HTTP_LOC_CONF_OFFSET,
+     offsetof(ngx_http_auth_spnego_loc_conf_t, session_timeout), NULL},
+
     ngx_null_command};
 
 /* Module Context */
@@ -346,7 +399,11 @@ ngx_module_t ngx_http_auth_spnego_module = {
     NULL,                  /* ngx_int_t (*init_process)(ngx_cycle_t *cycle) */
     NULL,                  /* ngx_int_t (*init_thread)(ngx_cycle_t *cycle) */
     NULL,                  /* void (*exit_thread)(ngx_cycle_t *cycle) */
+#if (SPNEGO_HAVE_SESSIONS)
+    ngx_http_auth_spnego_session_exit_process,
+#else
     NULL,                  /* void (*exit_process)(ngx_cycle_t *cycle) */
+#endif
     NULL,                  /* void (*exit_master)(ngx_cycle_t *cycle) */
     NGX_MODULE_V1_PADDING, /* 0, 0, 0, 0, 0, 0, 0, 0 */
     /* uintptr_t spare_hook{0-7}; */
@@ -422,6 +479,8 @@ static void *ngx_http_auth_spnego_create_loc_conf(ngx_conf_t *cf) {
     conf->delegate_credentials = NGX_CONF_UNSET;
     conf->constrained_delegation = NGX_CONF_UNSET;
     conf->channel_binding = NGX_CONF_UNSET_UINT;
+    conf->use_sessions = NGX_CONF_UNSET;
+    conf->session_timeout = NGX_CONF_UNSET;
 
     return conf;
 }
@@ -522,6 +581,186 @@ ngx_http_auth_spnego_sets_warning_directive(
 
     return conf->constrained_delegation != NGX_CONF_UNSET;
 }
+
+#if (SPNEGO_HAVE_SESSIONS)
+/* A worker's request handlers execute serially in its event loop. Reuse
+ * the crypto-only context to avoid parsing krb5.conf on each cookie hit.
+ * It holds no GSS contexts, client credentials, or session records. */
+static krb5_context spnego_session_crypto_context;
+
+static krb5_context
+ngx_http_auth_spnego_session_context(void) {
+    if (spnego_session_crypto_context == NULL) {
+        krb5_context kctx = NULL;
+        if (krb5_init_context(&kctx) != 0) {
+            return NULL;
+        }
+        spnego_session_crypto_context = kctx;
+    }
+    return spnego_session_crypto_context;
+}
+
+static void
+ngx_http_auth_spnego_session_exit_process(ngx_cycle_t *cycle) {
+    if (spnego_session_crypto_context != NULL) {
+        krb5_free_context(spnego_session_crypto_context);
+        spnego_session_crypto_context = NULL;
+    }
+}
+
+static void
+ngx_http_auth_spnego_session_wipe_key(void *data) {
+    size_t i;
+    for (i = 0; i < SPNEGO_SESSION_KEY_SIZE; i++) {
+        ((volatile u_char *)data)[i] = 0;
+    }
+}
+
+/* Read a dedicated random key once in the configuration/master process.
+ * Never use a Kerberos service key or place secrets in nginx.conf. */
+static ngx_int_t
+ngx_http_auth_spnego_session_load_key(ngx_conf_t *cf,
+                                      ngx_http_auth_spnego_loc_conf_t *conf) {
+    ngx_fd_t fd;
+    ngx_file_info_t st;
+    ssize_t n;
+    size_t used = 0;
+    u_char key[SPNEGO_SESSION_KEY_SIZE + 1];
+    ngx_int_t rc = NGX_ERROR;
+    ngx_pool_cleanup_t *cleanup;
+
+    fd = ngx_open_file(conf->session_key_file.data,
+                       NGX_FILE_RDONLY | O_NOFOLLOW | O_NONBLOCK,
+                       NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, ngx_errno,
+                           "auth_gss_session_key_file: cannot open %V",
+                           &conf->session_key_file);
+        return NGX_ERROR;
+    }
+
+    if (ngx_fd_info(fd, &st) == -1 || !ngx_is_file(&st)
+        || (st.st_uid != 0 && st.st_uid != geteuid())
+        || (st.st_mode & 077) != 0
+        || st.st_size != SPNEGO_SESSION_KEY_SIZE) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "auth_gss_session_key_file must be a regular "
+                           "32-byte file, owned by root or the nginx master "
+                           "user, with no group or other access");
+        goto done;
+    }
+
+    while (used < sizeof(key)) {
+        n = ngx_read_fd(fd, key + used, sizeof(key) - used);
+        if (n == -1 && ngx_errno == NGX_EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            goto done;
+        }
+        if (n == 0) {
+            break;
+        }
+        used += (size_t)n;
+    }
+    if (used != SPNEGO_SESSION_KEY_SIZE) {
+        goto done;
+    }
+
+    conf->session_key = ngx_pnalloc(cf->pool, SPNEGO_SESSION_KEY_SIZE);
+    cleanup = ngx_pool_cleanup_add(cf->pool, 0);
+    if (conf->session_key != NULL && cleanup != NULL) {
+        ngx_memcpy(conf->session_key, key, SPNEGO_SESSION_KEY_SIZE);
+        cleanup->data = conf->session_key;
+        cleanup->handler = ngx_http_auth_spnego_session_wipe_key;
+        rc = NGX_OK;
+    }
+
+done:
+    /* The volatile stores keep this temporary key out of dead-store
+     * elimination without requiring a new libc symbol. */
+    for (used = 0; used < sizeof(key); used++) {
+        ((volatile u_char *)key)[used] = 0;
+    }
+    ngx_close_file(fd);
+    return rc;
+}
+
+/* Bind cookies to the virtual server and the exact effective identity
+ * configuration. The principal allow-list is intentionally checked again
+ * on every request, including when administrators change it on reload. */
+static ngx_int_t
+ngx_http_auth_spnego_session_config(ngx_conf_t *cf,
+                                    ngx_http_auth_spnego_loc_conf_t *prev,
+                                    ngx_http_auth_spnego_loc_conf_t *conf) {
+    ngx_http_core_srv_conf_t *cscf =
+        ((ngx_http_conf_ctx_t *)cf->ctx)
+            ->srv_conf[ngx_http_core_module.ctx_index];
+    ngx_str_t service;
+    ngx_str_t remote_user = ngx_string("remote_user");
+    u_char *p;
+
+    if (conf->session_key_file.len == 0
+        || !conf->srvcname.len || !conf->negotiate_principal
+        || !cscf->server_name.len || !conf->realm.len
+        || conf->allow_basic || conf->delegate_credentials
+        || conf->constrained_delegation
+        || conf->channel_binding != NGX_HTTP_AUTH_SPNEGO_CB_OFF
+        || conf->session_timeout <= 0
+        || conf->session_timeout > SPNEGO_SESSION_MAX_AGE) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "auth_gss_use_sessions requires a key file, "
+                           "server_name, explicit service name, realm, "
+                           "Basic fallback off, delegation off, channel "
+                           "binding off, and timeout between 1s and 24h");
+        return NGX_ERROR;
+    }
+    if (!krb5_c_valid_enctype(SPNEGO_SESSION_ENCTYPE)) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "auth_gss_use_sessions: Kerberos AES256-SHA384 "
+                           "enctype is unavailable");
+        return NGX_ERROR;
+    }
+
+    /* nginx's remote_user getter assumes a Basic Authorization header.
+     * Register indexed storage so a cookie login can supply the validated
+     * identity directly, without synthesizing Basic credentials. */
+    if (ngx_http_get_variable_index(cf, &remote_user) == NGX_ERROR) {
+        return NGX_ERROR;
+    }
+    if (ngx_conf_full_name(cf->cycle, &conf->session_key_file, 1) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    if (prev->session_key != NULL
+        && prev->session_key_file.len == conf->session_key_file.len
+        && ngx_memcmp(prev->session_key_file.data, conf->session_key_file.data,
+                      conf->session_key_file.len) == 0) {
+        conf->session_key = prev->session_key;
+    } else if (ngx_http_auth_spnego_session_load_key(cf, conf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    service.data = (u_char *)conf->negotiate_principal;
+    service.len = ngx_strlen(service.data);
+    conf->session_scope.len = cscf->server_name.len + service.len
+                              + conf->realm.len + conf->keytab.len + 6;
+    if (conf->session_scope.len > SPNEGO_SESSION_MAX_SCOPE) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "auth_gss_use_sessions: configuration scope too long");
+        return NGX_ERROR;
+    }
+    conf->session_scope.data = ngx_pnalloc(cf->pool, conf->session_scope.len);
+    if (conf->session_scope.data == NULL) {
+        return NGX_ERROR;
+    }
+    p = ngx_snprintf(conf->session_scope.data, conf->session_scope.len,
+                     "%V%Z%V%Z%V%Z%V%Z", &cscf->server_name, &service,
+                     &conf->realm, &conf->keytab);
+    *p++ = (u_char)conf->fqun;
+    *p = (u_char)conf->map_to_local;
+    return NGX_OK;
+}
+#endif
 
 static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                                                  void *child) {
@@ -704,6 +943,24 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
     ngx_conf_merge_uint_value(conf->channel_binding,
                               prev->channel_binding,
                               NGX_HTTP_AUTH_SPNEGO_CB_OFF);
+
+    ngx_conf_merge_off_value(conf->use_sessions, prev->use_sessions, 0);
+    ngx_conf_merge_str_value(conf->session_key_file, prev->session_key_file, "");
+    ngx_conf_merge_sec_value(conf->session_timeout, prev->session_timeout, 3600);
+
+    if (conf->protect && conf->use_sessions) {
+#if (SPNEGO_HAVE_SESSIONS)
+        if (ngx_http_auth_spnego_session_config(cf, prev, conf) != NGX_OK) {
+            return NGX_CONF_ERROR;
+        }
+#else
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "auth_gss_use_sessions requires MIT Kerberos "
+                           "with AES256-SHA384 and a Unix SSL or "
+                           "--with-compat build");
+        return NGX_CONF_ERROR;
+#endif
+    }
 
 #ifndef NGX_HTTP_AUTH_SPNEGO_HAVE_CB_FLAG
     if (conf->channel_binding != NGX_HTTP_AUTH_SPNEGO_CB_OFF) {
@@ -1051,6 +1308,16 @@ ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
             redirected = (ctx != NULL);
         }
     }
+
+#if (SPNEGO_HAVE_SESSIONS)
+    if (ctx != NULL && ctx->ret == NGX_OK && ctx->session_expires
+        && !ctx->session_authenticated && r == r->main
+        && r->headers_out.status >= 200 && r->headers_out.status < 400
+        && r->err_status < 400) {
+        alcf = ngx_http_get_module_loc_conf(r, ngx_http_auth_spnego_module);
+        ngx_http_auth_spnego_issue_session(r, ctx, alcf);
+    }
+#endif
 
     if (ctx == NULL || ctx->ret != NGX_OK || ctx->token_out_b64.len == 0) {
         return ngx_http_next_header_filter(r);
@@ -2539,7 +2806,8 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
                                    ngx_http_auth_spnego_loc_conf_t *alcf) {
     ngx_int_t ret = NGX_DECLINED;
     ngx_str_t spnego_token = ngx_null_string;
-    OM_uint32 major_status, minor_status, ret_flags;
+    OM_uint32 major_status, minor_status, ret_flags, lifetime = 0;
+    gss_OID actual_mech = GSS_C_NO_OID;
     gss_buffer_desc service = GSS_C_EMPTY_BUFFER;
     gss_name_t my_gss_name = GSS_C_NO_NAME;
 
@@ -2551,6 +2819,9 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
     gss_name_t client_name = GSS_C_NO_NAME;
     gss_buffer_desc output_token = GSS_C_EMPTY_BUFFER;
     gss_channel_bindings_t cb;
+#if (SPNEGO_HAVE_SESSIONS)
+    bool gss_complete = false;
+#endif
 
     if (ctx == NULL || ctx->token.len == 0)
         return ret;
@@ -2639,14 +2910,18 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
 
     major_status = gss_accept_sec_context(
         &minor_status, &gss_context, my_gss_creds, &input_token,
-        cb, &client_name, NULL, &output_token,
-        &ret_flags, NULL, &delegated_creds);
+        cb, &client_name, &actual_mech, &output_token,
+        &ret_flags, &lifetime, &delegated_creds);
 
     if (GSS_ERROR(major_status)) {
         spnego_debug1("%s", get_gss_error(r->pool, major_status, minor_status,
                                           "gss_accept_sec_context() failed"));
         spnego_error(NGX_DECLINED);
     }
+
+#if (SPNEGO_HAVE_SESSIONS)
+    gss_complete = (major_status == GSS_S_COMPLETE);
+#endif
 
     if (major_status & GSS_S_CONTINUE_NEEDED) {
         spnego_debug0("only one authentication iteration allowed");
@@ -2725,6 +3000,22 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
             spnego_log_error("Failed to set remote_user");
         }
         spnego_debug1("user is %V", &r->headers_in.user);
+#if (SPNEGO_HAVE_SESSIONS)
+        /* Only completed Kerberos authentication may establish a session.
+         * Never extend the session past the remaining GSS context lifetime. */
+        if (alcf->use_sessions && r->connection->ssl != NULL
+            && gss_complete && actual_mech != GSS_C_NO_OID
+            && actual_mech->length == gss_mech_krb5->length
+            && ngx_memcmp(actual_mech->elements, gss_mech_krb5->elements,
+                          actual_mech->length) == 0 && lifetime != 0) {
+            uint64_t ttl = (uint64_t)alcf->session_timeout;
+            if (lifetime != GSS_C_INDEFINITE && lifetime < ttl) {
+                ttl = lifetime;
+            }
+            ctx->session_issued = (uint64_t)ngx_time();
+            ctx->session_expires = ctx->session_issued + ttl;
+        }
+#endif
     }
 
     gss_release_buffer(&minor_status, &output_token);
@@ -2801,6 +3092,22 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
         return false;
     }
 
+#if (SPNEGO_HAVE_SESSIONS)
+    /* Cookie-derived credentials may never cross into a location requiring
+     * fresh GSS/Basic auth or a different session trust scope. */
+    if (ctx->session_authenticated) {
+        return b->use_sessions && b->session_key != NULL
+               && ngx_http_auth_spnego_same_string(&a->session_scope,
+                                                    &b->session_scope)
+               && ngx_memcmp(a->session_key, b->session_key,
+                             SPNEGO_SESSION_KEY_SIZE) == 0
+               && ctx->session_issued <= (uint64_t)ngx_time()
+               && ctx->session_expires > (uint64_t)ngx_time()
+               && ctx->session_expires - ctx->session_issued
+                  <= (uint64_t)b->session_timeout;
+    }
+#endif
+
     /* An empty token marks a Basic login, which needs Basic allowed at b. */
     if (ctx->token.len == 0 && !b->allow_basic) {
         return false;
@@ -2854,6 +3161,17 @@ ngx_http_auth_spnego_same_authorization(ngx_http_request_t *r,
                                         ngx_http_auth_spnego_ctx_t *ctx) {
     ngx_table_elt_t *h = r->headers_in.authorization;
 
+#if (SPNEGO_HAVE_SESSIONS)
+    if (ctx->session_authenticated) {
+        ngx_str_t cookie = ngx_null_string;
+        /* A changed or removed cookie, or newly supplied Authorization
+         * header, invalidates the saved cookie login on a redirect. */
+        return h == NULL
+               && ngx_http_auth_spnego_find_session(r, &cookie) == NGX_OK
+               && ngx_http_auth_spnego_same_string(&cookie,
+                                                   &ctx->session_cookie);
+    }
+#endif
     if (h == NULL || (h->value.len != ctx->authorization_set.len)) {
         return false;
     }
@@ -2914,6 +3232,25 @@ ngx_http_auth_spnego_unauthorized_by_satisfy(ngx_http_request_t *r,
 }
 
 
+#if (SPNEGO_HAVE_SESSIONS)
+static void
+ngx_http_auth_spnego_session_remote_user(ngx_http_request_t *r, bool valid) {
+    ngx_str_t name = ngx_string("remote_user");
+    ngx_http_variable_value_t *v =
+        ngx_http_auth_spnego_indexed_variable(r, &name);
+
+    if (v != NULL) {
+        *v = ngx_http_variable_null_value;
+        if (valid) {
+            v->data = r->headers_in.user.data;
+            v->len = r->headers_in.user.len;
+        } else {
+            v->valid = 0;
+        }
+    }
+}
+#endif
+
 /* Changed settings cannot authenticate the saved login's bogus header.
  * Keep the login for a later accepting location, but suppress its username
  * and reply token here. Negotiate challenges bypass nginx's auth_delay,
@@ -2926,6 +3263,11 @@ ngx_http_auth_spnego_challenge_again(ngx_http_request_t *r,
 
     ngx_http_auth_spnego_clear_challenge(r, ctx);
     ngx_str_set(&r->headers_in.user, "");
+#if (SPNEGO_HAVE_SESSIONS)
+    if (ctx->session_authenticated) {
+        ngx_http_auth_spnego_session_remote_user(r, false);
+    }
+#endif
     if (alcf->allow_basic) {
         ret = ngx_http_auth_spnego_headers_basic_only(r, ctx, alcf);
     } else {
@@ -2958,8 +3300,19 @@ ngx_http_auth_spnego_reuse_login(ngx_http_request_t *r,
     r->headers_in.user = ctx->user;
     if (!ngx_spnego_authorized_principal(r, &r->headers_in.user, alcf)) {
         spnego_debug0("User not authorized");
+#if (SPNEGO_HAVE_SESSIONS)
+        if (ctx->session_authenticated) {
+            ngx_str_set(&r->headers_in.user, "");
+            ngx_http_auth_spnego_session_remote_user(r, false);
+        }
+#endif
         return (ctx->ret = NGX_HTTP_FORBIDDEN);
     }
+#if (SPNEGO_HAVE_SESSIONS)
+    if (ctx->session_authenticated) {
+        ngx_http_auth_spnego_session_remote_user(r, true);
+    }
+#endif
     ctx->head = 0;
     ctx->uri_changes = r->uri_changes;
     spnego_debug0("Already authenticated");
@@ -2975,12 +3328,17 @@ ngx_http_auth_spnego_save_login(ngx_http_request_t *r,
                                 ngx_http_auth_spnego_ctx_t *ctx,
                                 ngx_http_auth_spnego_loc_conf_t *alcf) {
     ngx_pool_cleanup_t *cln;
-    ngx_str_t authorization_set;
+    ngx_str_t authorization_set = ngx_null_string;
 
-    authorization_set = r->headers_in.authorization->value;
-    authorization_set.data = ngx_pstrdup(r->pool, &authorization_set);
-    if (authorization_set.data == NULL) {
-        return NGX_ERROR;
+    if (!ctx->session_authenticated) {
+        if (r->headers_in.authorization == NULL) {
+            return NGX_ERROR;
+        }
+        authorization_set = r->headers_in.authorization->value;
+        authorization_set.data = ngx_pstrdup(r->pool, &authorization_set);
+        if (authorization_set.data == NULL) {
+            return NGX_ERROR;
+        }
     }
 
     cln = ngx_pool_cleanup_add(r->pool, 0);
@@ -3013,6 +3371,412 @@ ngx_http_auth_spnego_save_and_authorize(ngx_http_request_t *r,
     }
     return NGX_OK;
 }
+
+
+#if (SPNEGO_HAVE_SESSIONS)
+/*
+ * Stateless, non-sliding sessions. MIT Kerberos RFC 8009 encryption
+ * supplies a random confounder and a 192-bit integrity tag. The dedicated
+ * random key is never used for Kerberos tickets or any other purpose.
+ * The plaintext has an explicit version and length-delimited fields:
+ * magic | issued (8) | expires (8) | scope length (2) | host length (2)
+ * | username length (2) | local TLS port (2) | scope | host
+ * | final mapped username.
+ */
+#define SPNEGO_SESSION_HEADER_SIZE (sizeof(SPNEGO_SESSION_MAGIC) - 1 + 24)
+
+static u_char *
+ngx_http_auth_spnego_session_put_uint(u_char *p, uint64_t n, size_t bytes) {
+    size_t i;
+    for (i = bytes; i != 0; i--) {
+        *p++ = (u_char)(n >> ((i - 1) * 8));
+    }
+    return p;
+}
+
+static uint64_t
+ngx_http_auth_spnego_session_get_uint(const u_char **p, size_t bytes) {
+    uint64_t n = 0;
+    while (bytes--) {
+        n = (n << 8) | *(*p)++;
+    }
+    return n;
+}
+
+/* Cookies are host-scoped by browsers, not port-scoped. Add the actual
+ * local TLS listener port to the authenticated payload so separate
+ * services on the same host cannot share a session accidentally. */
+static in_port_t
+ngx_http_auth_spnego_session_port(ngx_http_request_t *r) {
+    if (ngx_connection_local_sockaddr(r->connection, NULL, 0) != NGX_OK) {
+        return 0;
+    }
+    return ngx_inet_get_port(r->connection->local_sockaddr);
+}
+
+static bool
+ngx_http_auth_spnego_session_valid_user(ngx_str_t *user) {
+    size_t i;
+    if (user->len == 0 || user->len > SPNEGO_SESSION_MAX_USER) {
+        return false;
+    }
+    /* Keep the same username constraints as the existing Basic-shaped
+     * Negotiate path. Do not place control bytes in an identity header. */
+    for (i = 0; i < user->len; i++) {
+        if (user->data[i] < 0x20 || user->data[i] == 0x7f
+            || user->data[i] == ':') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void
+ngx_http_auth_spnego_session_keyblock(krb5_keyblock *key,
+                                     ngx_http_auth_spnego_loc_conf_t *alcf) {
+    ngx_memzero(key, sizeof(*key));
+    key->enctype = SPNEGO_SESSION_ENCTYPE;
+    key->length = SPNEGO_SESSION_KEY_SIZE;
+    key->contents = alcf->session_key;
+}
+
+/* Scan every Cookie header and reject ambiguous duplicate names. Do not
+ * rely on nginx's first-match parser or accept a partial/truncated value. */
+static ngx_int_t
+ngx_http_auth_spnego_find_session(ngx_http_request_t *r, ngx_str_t *cookie) {
+    ngx_list_part_t *part;
+    ngx_table_elt_t *h;
+    ngx_uint_t i;
+    u_char *p, *end, *start, *stop, *eq, *name_end, *val;
+    size_t name_len = sizeof(SPNEGO_SESSION_COOKIE) - 1;
+    unsigned found = 0;
+
+    for (part = &r->headers_in.headers.part; part; part = part->next) {
+        h = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (h[i].hash == 0 || h[i].key.len != sizeof("Cookie") - 1
+                || ngx_strncasecmp(h[i].key.data, (u_char *)"Cookie",
+                                   sizeof("Cookie") - 1) != 0) {
+                continue;
+            }
+            p = h[i].value.data;
+            end = p + h[i].value.len;
+            while (p < end) {
+                start = p;
+                while (p < end && *p != ';') {
+                    p++;
+                }
+                stop = p;
+                if (p < end) {
+                    p++;
+                }
+                while (start < stop && (*start == ' ' || *start == '\t')) {
+                    start++;
+                }
+                eq = start;
+                while (eq < stop && *eq != '=') {
+                    eq++;
+                }
+                name_end = eq;
+                while (name_end > start
+                       && (name_end[-1] == ' ' || name_end[-1] == '\t')) {
+                    name_end--;
+                }
+                if ((size_t)(name_end - start) != name_len
+                    || ngx_memcmp(start, SPNEGO_SESSION_COOKIE, name_len) != 0) {
+                    continue;
+                }
+                if (++found != 1 || eq == stop) {
+                    return NGX_DECLINED;
+                }
+                val = eq + 1;
+                while (val < stop && (*val == ' ' || *val == '\t')) {
+                    val++;
+                }
+                while (stop > val && (stop[-1] == ' ' || stop[-1] == '\t')) {
+                    stop--;
+                }
+                cookie->data = val;
+                cookie->len = (size_t)(stop - val);
+            }
+        }
+    }
+    return found == 1 && cookie->len != 0 ? NGX_OK : NGX_DECLINED;
+}
+
+static ngx_int_t
+ngx_http_auth_spnego_decode_session(ngx_http_request_t *r, ngx_str_t *cookie,
+                                    ngx_str_t *wire) {
+    size_t i;
+    u_char c;
+    ngx_str_t canonical;
+
+    if (cookie->len > ngx_base64_encoded_length(SPNEGO_SESSION_MAX_WIRE)) {
+        return NGX_DECLINED;
+    }
+    for (i = 0; i < cookie->len; i++) {
+        c = cookie->data[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+              || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            return NGX_DECLINED;
+        }
+    }
+    wire->data = ngx_pnalloc(r->pool, ngx_base64_decoded_length(cookie->len));
+    canonical.data = ngx_pnalloc(r->pool, cookie->len + 4);
+    if (wire->data == NULL || canonical.data == NULL) {
+        return NGX_ERROR;
+    }
+    if (ngx_decode_base64url(wire, cookie) != NGX_OK
+        || wire->len == 0 || wire->len > SPNEGO_SESSION_MAX_WIRE) {
+        return NGX_DECLINED;
+    }
+    ngx_encode_base64url(&canonical, wire);
+    if (canonical.len != cookie->len
+        || ngx_memcmp(canonical.data, cookie->data, cookie->len) != 0) {
+        return NGX_DECLINED;
+    }
+    return NGX_OK;
+}
+
+/* Crypto is deliberately independent of a GSS acceptor credential or KDC
+ * round trip. Invalid cookies are cache misses, never authenticated users. */
+static ngx_int_t
+ngx_http_auth_spnego_open_session(ngx_http_request_t *r,
+                                  ngx_http_auth_spnego_ctx_t *ctx,
+                                  ngx_http_auth_spnego_loc_conf_t *alcf,
+                                  ngx_str_t *user) {
+    ngx_str_t cookie = ngx_null_string, wire;
+    ngx_str_t *host = &r->headers_in.server;
+    krb5_context kctx;
+    krb5_keyblock key;
+    krb5_enc_data encrypted;
+    krb5_data plain;
+    ngx_int_t rc;
+    krb5_error_code err;
+    const u_char *p;
+    size_t scope_len, host_len, user_len;
+    in_port_t port = ngx_http_auth_spnego_session_port(r);
+    uint64_t issued, expires, now = (uint64_t)ngx_time();
+
+    if (!port || !host->len || host->len > SPNEGO_SESSION_MAX_HOST
+        || alcf->session_key == NULL
+        || ngx_http_auth_spnego_find_session(r, &cookie) != NGX_OK) {
+        return NGX_DECLINED;
+    }
+    rc = ngx_http_auth_spnego_decode_session(r, &cookie, &wire);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+    ngx_memzero(&plain, sizeof(plain));
+    plain.length = wire.len;
+    plain.data = ngx_pnalloc(r->pool, wire.len);
+    if (plain.data == NULL) {
+        return NGX_ERROR;
+    }
+    kctx = ngx_http_auth_spnego_session_context();
+    if (kctx == NULL) {
+        return NGX_DECLINED;
+    }
+    ngx_http_auth_spnego_session_keyblock(&key, alcf);
+    ngx_memzero(&encrypted, sizeof(encrypted));
+    encrypted.enctype = SPNEGO_SESSION_ENCTYPE;
+    encrypted.ciphertext.data = (char *)wire.data;
+    encrypted.ciphertext.length = wire.len;
+    err = krb5_c_decrypt(kctx, &key, SPNEGO_SESSION_USAGE, NULL,
+                         &encrypted, &plain);
+
+    if (err || plain.length < SPNEGO_SESSION_HEADER_SIZE) {
+        return NGX_DECLINED;
+    }
+    p = (const u_char *)plain.data;
+    if (ngx_memcmp(p, SPNEGO_SESSION_MAGIC,
+                   sizeof(SPNEGO_SESSION_MAGIC) - 1) != 0) {
+        return NGX_DECLINED;
+    }
+    p += sizeof(SPNEGO_SESSION_MAGIC) - 1;
+    issued = ngx_http_auth_spnego_session_get_uint(&p, 8);
+    expires = ngx_http_auth_spnego_session_get_uint(&p, 8);
+    scope_len = ngx_http_auth_spnego_session_get_uint(&p, 2);
+    host_len = ngx_http_auth_spnego_session_get_uint(&p, 2);
+    user_len = ngx_http_auth_spnego_session_get_uint(&p, 2);
+
+    if (ngx_http_auth_spnego_session_get_uint(&p, 2) != port
+        || issued > now || expires <= now || expires <= issued
+        || expires - issued > (uint64_t)alcf->session_timeout
+        || scope_len != alcf->session_scope.len || host_len != host->len
+        || scope_len + host_len + user_len
+            != plain.length - SPNEGO_SESSION_HEADER_SIZE
+        || ngx_memcmp(p, alcf->session_scope.data, scope_len) != 0
+        || ngx_memcmp(p + scope_len, host->data, host_len) != 0) {
+        return NGX_DECLINED;
+    }
+    user->len = user_len;
+    user->data = (u_char *)p + scope_len + host_len;
+    if (!ngx_http_auth_spnego_session_valid_user(user)) {
+        return NGX_DECLINED;
+    }
+    ctx->session_cookie.len = cookie.len;
+    ctx->session_cookie.data = ngx_pstrdup(r->pool, &cookie);
+    if (ctx->session_cookie.data == NULL) {
+        return NGX_ERROR;
+    }
+    ctx->session_issued = issued;
+    ctx->session_expires = expires;
+    return NGX_OK;
+}
+
+static ngx_int_t
+ngx_http_auth_spnego_accept_session(ngx_http_request_t *r,
+                                    ngx_http_auth_spnego_ctx_t *ctx,
+                                    ngx_http_auth_spnego_loc_conf_t *alcf) {
+    ngx_str_t user;
+    ngx_int_t rc;
+
+    rc = ngx_http_auth_spnego_open_session(r, ctx, alcf, &user);
+    if (rc != NGX_OK) {
+        spnego_debug0("SPNEGO session miss; using normal authentication");
+        return rc == NGX_ERROR
+            ? (ctx->ret = NGX_HTTP_INTERNAL_SERVER_ERROR) : NGX_DECLINED;
+    }
+
+    if (!ngx_spnego_authorized_principal(r, &user, alcf)) {
+        return (ctx->ret = NGX_HTTP_FORBIDDEN);
+    }
+
+    /* Publish only the authenticated identity, not a Basic credential.
+     * The indexed variable is also updated after an internal redirect. */
+    r->headers_in.user = user;
+    ctx->session_authenticated = 1;
+    if (ngx_http_auth_spnego_save_login(r, ctx, alcf) != NGX_OK) {
+        return (ctx->ret = NGX_HTTP_INTERNAL_SERVER_ERROR);
+    }
+    ngx_http_auth_spnego_session_remote_user(r, true);
+    spnego_debug0("SPNEGO session authenticated");
+    return (ctx->ret = NGX_OK);
+}
+
+static void
+ngx_http_auth_spnego_issue_session(ngx_http_request_t *r,
+                                    ngx_http_auth_spnego_ctx_t *ctx,
+                                    ngx_http_auth_spnego_loc_conf_t *alcf) {
+    ngx_str_t *host = &r->headers_in.server, *user = &ctx->user;
+    ngx_str_t wire, cookie, value;
+    krb5_context kctx;
+    krb5_keyblock key;
+    krb5_data plain;
+    krb5_enc_data encrypted;
+    krb5_error_code err;
+    size_t wire_len;
+    u_char *p;
+    ngx_table_elt_t *h;
+    uint64_t now = (uint64_t)ngx_time();
+    in_port_t port = ngx_http_auth_spnego_session_port(r);
+
+    if (!port || !alcf->protect || !alcf->use_sessions || !alcf->session_key
+        || !ctx->alcf || !ctx->alcf->session_key || !r->connection->ssl
+        || !ngx_http_auth_spnego_same_string(&alcf->session_scope,
+                                             &ctx->alcf->session_scope)
+        || ngx_memcmp(alcf->session_key, ctx->alcf->session_key,
+                      SPNEGO_SESSION_KEY_SIZE) != 0
+        || !host->len || host->len > SPNEGO_SESSION_MAX_HOST
+        || !ngx_http_auth_spnego_session_valid_user(user)
+        || ctx->session_issued > now || ctx->session_expires <= now
+        || ctx->session_expires - ctx->session_issued
+           > (uint64_t)alcf->session_timeout
+        || !ngx_spnego_authorized_principal(r, user, alcf)) {
+        return;
+    }
+    ngx_memzero(&plain, sizeof(plain));
+    plain.length = SPNEGO_SESSION_HEADER_SIZE + alcf->session_scope.len
+                   + host->len + user->len;
+    plain.data = ngx_pnalloc(r->pool, plain.length);
+    if (plain.data == NULL) {
+        goto failed;
+    }
+    p = ngx_cpymem((u_char *)plain.data, SPNEGO_SESSION_MAGIC,
+                   sizeof(SPNEGO_SESSION_MAGIC) - 1);
+    p = ngx_http_auth_spnego_session_put_uint(p, ctx->session_issued, 8);
+    p = ngx_http_auth_spnego_session_put_uint(p, ctx->session_expires, 8);
+    p = ngx_http_auth_spnego_session_put_uint(p, alcf->session_scope.len, 2);
+    p = ngx_http_auth_spnego_session_put_uint(p, host->len, 2);
+    p = ngx_http_auth_spnego_session_put_uint(p, user->len, 2);
+    p = ngx_http_auth_spnego_session_put_uint(p, port, 2);
+    p = ngx_cpymem(p, alcf->session_scope.data, alcf->session_scope.len);
+    p = ngx_cpymem(p, host->data, host->len);
+    ngx_memcpy(p, user->data, user->len);
+
+    kctx = ngx_http_auth_spnego_session_context();
+    if (kctx == NULL) {
+        goto failed;
+    }
+    err = krb5_c_encrypt_length(kctx, SPNEGO_SESSION_ENCTYPE, plain.length,
+                                &wire_len);
+    if (err || wire_len > SPNEGO_SESSION_MAX_WIRE) {
+        goto failed;
+    }
+    wire.data = ngx_pnalloc(r->pool, wire_len);
+    if (wire.data == NULL) {
+        goto failed;
+    }
+    ngx_http_auth_spnego_session_keyblock(&key, alcf);
+    ngx_memzero(&encrypted, sizeof(encrypted));
+    encrypted.enctype = SPNEGO_SESSION_ENCTYPE;
+    encrypted.ciphertext.data = (char *)wire.data;
+    encrypted.ciphertext.length = wire_len;
+    err = krb5_c_encrypt(kctx, &key, SPNEGO_SESSION_USAGE, NULL,
+                         &plain, &encrypted);
+    if (err) {
+        goto failed;
+    }
+    wire.len = encrypted.ciphertext.length;
+    cookie.data = ngx_pnalloc(r->pool, ngx_base64_encoded_length(wire.len));
+    if (cookie.data == NULL) {
+        goto failed;
+    }
+    ngx_encode_base64url(&cookie, &wire);
+
+    value.len = sizeof(SPNEGO_SESSION_COOKIE
+                       "=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=")
+                - 1 + cookie.len + NGX_INT64_LEN;
+    value.data = ngx_pnalloc(r->pool, value.len);
+    if (value.data == NULL) {
+        goto failed;
+    }
+    p = ngx_snprintf(value.data, value.len,
+                     SPNEGO_SESSION_COOKIE "=%V; Path=/; Secure; HttpOnly; "
+                     "SameSite=Lax; Max-Age=%uL", &cookie,
+                     ctx->session_expires - now);
+    value.len = p - value.data;
+
+    /* A response carrying a new bearer credential must not be cached.
+     * Add a separate header, preserving any upstream Cache-Control. */
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        goto failed;
+    }
+    ngx_memzero(h, sizeof(*h));
+    h->hash = 1;
+    ngx_str_set(&h->key, "Cache-Control");
+    ngx_str_set(&h->value, "private, no-store");
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        goto failed;
+    }
+    ngx_memzero(h, sizeof(*h));
+    h->hash = 1;
+    ngx_str_set(&h->key, "Set-Cookie");
+    h->value = value;
+    spnego_debug0("SPNEGO session issued");
+    return;
+
+failed:
+    /* Failure to establish the optimization must not break a successful
+     * Kerberos login; the next request will negotiate as before. */
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                  "SPNEGO session could not be issued");
+}
+#endif
 
 
 /* Basic credentials get their own result, including a Basic only challenge
@@ -3138,6 +3902,16 @@ ngx_http_auth_spnego_authenticate(ngx_http_request_t *r,
     }
     spnego_debug0("Begin auth");
 
+#if (SPNEGO_HAVE_SESSIONS)
+    if (alcf->use_sessions && r->headers_in.authorization == NULL
+        && r->connection->ssl != NULL) {
+        ret = ngx_http_auth_spnego_accept_session(r, ctx, alcf);
+        if (ret != NGX_DECLINED) {
+            return ret;
+        }
+    }
+#endif
+
     if (allow_basic) {
         spnego_debug0("Detect basic auth");
         ret = ngx_http_auth_basic_user(r);
@@ -3190,6 +3964,11 @@ ngx_http_auth_spnego_restore_login(ngx_http_request_t *r,
 
     spnego_debug0("Authorization header changed after login");
     ctx->alcf = NULL;
+#if (SPNEGO_HAVE_SESSIONS)
+    if (ctx->session_authenticated) {
+        ngx_http_auth_spnego_session_remote_user(r, false);
+    }
+#endif
     ngx_str_null(&r->headers_in.user);
     ngx_str_null(&r->headers_in.passwd);
     ctx = ngx_http_auth_spnego_new_ctx(r);
