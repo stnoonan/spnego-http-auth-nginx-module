@@ -73,8 +73,9 @@ typedef long _off_t;
 #define spnego_free_unparsed_name(ctx, s) krb5_free_unparsed_name(ctx, s)
 #endif
 
-/* nginx 1.31.0 added proxy authentication for CONNECT. With older versions,
- * CONNECT is handled like any other method. */
+/* Prior to 1.31.0, nginx offers no native proxy auth, so doesn't have the same
+ * symbols defined. Re-added here for backwards compat and source compatibility.
+ */
 #ifndef ngx_http_proxy_auth
 #define ngx_http_proxy_auth(r) 0
 #define NGX_HTTP_PROXY_AUTH_REQUIRED 407
@@ -137,7 +138,8 @@ ngx_int_t ngx_http_auth_spnego_set_bogus_authorization(ngx_http_request_t *r);
 static ngx_int_t ngx_http_auth_spnego_header_filter(ngx_http_request_t *r);
 static ngx_int_t ngx_http_auth_spnego_add_www_authenticate(ngx_http_request_t *r,
                                                             ngx_str_t *value,
-                                                            ngx_uint_t hash);
+                                                            ngx_uint_t hash,
+                                                            bool proxy);
 
 /* The major status is the GSSAPI error, the minor status has the details
  * from the mechanism. */
@@ -199,6 +201,7 @@ typedef struct {
     ngx_int_t head;              /* non-zero flag if headers set */
     ngx_int_t ret;               /* current return code */
     ngx_str_t token_out_b64;     /* base64 encoded output token */
+    bool proxy;                  /* login was for the proxy, not the site */
     ngx_str_t user;              /* authenticated username */
     ngx_str_t authorization_set; /* copy of the header value after login */
     ngx_str_t ccache;            /* delegated cache name, kept across refusals */
@@ -1058,8 +1061,9 @@ ngx_http_auth_spnego_unauthorized(ngx_http_request_t *r) {
 /* The response header that asks for a login: Proxy-Authenticate for CONNECT,
  * otherwise WWW-Authenticate. */
 static ngx_table_elt_t **
-ngx_http_auth_spnego_challenge_header(ngx_http_request_t *r, ngx_str_t *name) {
-    if (ngx_http_proxy_auth(r)) {
+ngx_http_auth_spnego_challenge_header(ngx_http_request_t *r, ngx_str_t *name,
+                                      bool proxy) {
+    if (proxy) {
         ngx_str_set(name, "Proxy-Authenticate");
         return &r->headers_out.proxy_authenticate;
     }
@@ -1099,11 +1103,12 @@ ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
 
-    /* After a redirect, 401 (407 for CONNECT) and 403 describe the
-     * destination's challenge or refusal, so they do not carry the saved
-     * login's reply token. */
+    /* The token belongs to the login that already succeeded. After a redirect,
+     * a 401 or 407 asks for a new login and a 403 refuses access, so don't send
+     * the old token with them. */
     if (redirected) {
-        if (r->headers_out.status    == ngx_http_auth_spnego_unauthorized(r)
+        if (r->headers_out.status    == NGX_HTTP_UNAUTHORIZED
+            || r->headers_out.status == NGX_HTTP_PROXY_AUTH_REQUIRED
             || r->headers_out.status == NGX_HTTP_FORBIDDEN) {
             return ngx_http_next_header_filter(r);
         }
@@ -1116,7 +1121,8 @@ ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
     }
     ngx_snprintf(value.data, value.len, "Negotiate %V", &ctx->token_out_b64);
 
-    if (ngx_http_auth_spnego_add_www_authenticate(r, &value, 1) != NGX_OK) {
+    if (ngx_http_auth_spnego_add_www_authenticate(r, &value, 1, ctx->proxy)
+        != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -1126,7 +1132,8 @@ ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
 
 static ngx_int_t
 ngx_http_auth_spnego_add_www_authenticate(ngx_http_request_t *r,
-                                          ngx_str_t *value, ngx_uint_t hash)
+                                          ngx_str_t *value, ngx_uint_t hash,
+                                          bool proxy)
 {
     ngx_table_elt_t **header;
     ngx_table_elt_t *h = ngx_list_push(&r->headers_out.headers);
@@ -1135,7 +1142,7 @@ ngx_http_auth_spnego_add_www_authenticate(ngx_http_request_t *r,
     }
 
     h->hash = hash;
-    header = ngx_http_auth_spnego_challenge_header(r, &h->key);
+    header = ngx_http_auth_spnego_challenge_header(r, &h->key, proxy);
 #if defined(nginx_version) && nginx_version >= 1023000
     h->next = *header;
 #endif
@@ -1159,7 +1166,8 @@ ngx_http_auth_spnego_add_basic_header(ngx_http_request_t *r,
     }
     ngx_snprintf(value.data, value.len, "Basic realm=\"%V\", charset=\"UTF-8\"",
                  &alcf->realm);
-    return ngx_http_auth_spnego_add_www_authenticate(r, &value, hash);
+    return ngx_http_auth_spnego_add_www_authenticate(r, &value, hash,
+                                                     ngx_http_proxy_auth(r));
 }
 
 
@@ -1193,7 +1201,9 @@ ngx_http_auth_spnego_headers(ngx_http_request_t *r,
         ngx_snprintf(value.data, value.len, "Negotiate %V", token);
     }
 
-    if (ngx_http_auth_spnego_add_www_authenticate(r, &value, 1) != NGX_OK) {
+    if (ngx_http_auth_spnego_add_www_authenticate(r, &value, 1,
+                                                 ngx_http_proxy_auth(r))
+        != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -2897,6 +2907,12 @@ ngx_http_auth_spnego_same_authorization(ngx_http_request_t *r,
                                         ngx_http_auth_spnego_ctx_t *ctx) {
     ngx_table_elt_t *h = ngx_http_auth_spnego_authorization(r);
 
+    /* Don't reuse a proxy login for a normal page, even if the client sent the
+     * same value in both headers. error_page can turn a CONNECT into a GET for
+     * such a page. */
+    if (ctx->proxy != ngx_http_proxy_auth(r)) {
+        return false;
+    }
     if (h == NULL || (h->value.len != ctx->authorization_set.len)) {
         return false;
     }
@@ -2922,7 +2938,7 @@ ngx_http_auth_spnego_clear_challenge(ngx_http_request_t *r,
     if (h == NULL) {
         return;
     }
-    header = ngx_http_auth_spnego_challenge_header(r, &name);
+    header = ngx_http_auth_spnego_challenge_header(r, &name, ctx->proxy);
     if (h->key.len       == name.len
         && ngx_strncasecmp(h->key.data, name.data, name.len) == 0
         && h->value.data == ctx->challenge_value.data
@@ -2980,7 +2996,9 @@ ngx_http_auth_spnego_challenge_again(ngx_http_request_t *r,
     if (ret == NGX_ERROR) {
         return (ctx->ret = NGX_HTTP_INTERNAL_SERVER_ERROR);
     }
-    ctx->challenge = *ngx_http_auth_spnego_challenge_header(r, &name);
+    ctx->challenge =
+        *ngx_http_auth_spnego_challenge_header(r, &name,
+                                               ngx_http_proxy_auth(r));
     ctx->challenge_value = ctx->challenge->value;
     if (alcf->allow_basic) {
         return (ctx->ret = ngx_http_auth_spnego_unauthorized(r));
@@ -3035,6 +3053,7 @@ ngx_http_auth_spnego_save_login(ngx_http_request_t *r,
     }
     ctx->user = r->headers_in.user;
     ctx->authorization_set = authorization_set;
+    ctx->proxy = ngx_http_proxy_auth(r);
     ctx->alcf = alcf;
     ctx->uri_changes = r->uri_changes;
     cln->data = ctx;
@@ -3224,7 +3243,13 @@ static ngx_int_t
 ngx_http_auth_spnego_restore_login(ngx_http_request_t *r,
                                    ngx_http_auth_spnego_ctx_t *ctx,
                                    ngx_http_auth_spnego_loc_conf_t *alcf) {
-    if (r->err_status != ngx_http_auth_spnego_unauthorized(r)) {
+    ngx_uint_t status = ctx->proxy ? NGX_HTTP_PROXY_AUTH_REQUIRED
+                                   : NGX_HTTP_UNAUTHORIZED;
+
+    /* Remove the old WWW-Authenticate or Proxy-Authenticate header unless this
+     * is the error page for that 401 or 407. Don't go by the current method:
+     * error_page can change it from CONNECT to GET. */
+    if (r->err_status != status) {
         ngx_http_auth_spnego_clear_challenge(r, ctx);
     }
     ctx->redirected = 1;

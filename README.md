@@ -119,10 +119,10 @@ nginx 1.31.0 and later can act as a forward proxy with `tunnel_pass`.  Clients
 then send `CONNECT` requests, and `auth_gss` works as proxy authentication: the
 login is read from `Proxy-Authorization`, and a missing login or a wrong password
 gets a 407 with `Proxy-Authenticate`.  A user who is not allowed gets a 403, as
-without a proxy.  If `error_page` leads from a `CONNECT` request to a page, nginx
+without a proxy.  If `error_page` leads from a `CONNECT` request to a URI, nginx
 changes the method to `GET` and the login is not kept.  If `auth_gss` is on for
-that page, the client gets a 401.  An `Authorization` header in a `CONNECT`
-request is ignored.
+that page, the login is read from `Authorization` instead, and a missing login
+gets a 401.  An `Authorization` header in a `CONNECT` request is ignored.
 
     resolver 192.0.2.53;  # finds the hosts that clients ask for
 

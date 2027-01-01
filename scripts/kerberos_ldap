@@ -528,6 +528,49 @@ server {
 EOF
 }
 
+# / accepts the login but refuses access, and $2, an error_page directive, sends
+# the refusal on. An error_page to a URI turns CONNECT into GET, and a named
+# location keeps it. @second asks again, because its service name differs from
+# the one of the login, and $4, if given, replaces its error_page. $1 is the
+# port, $3 has the directives for /page and @page. return answers before
+# auth_gss runs, so a page that checks the login needs a content handler such
+# as empty_gif.
+connect_error_page_server()
+{
+	[ "${HAVE_CONNECT}" -eq 1 ] || return 0
+	cat <<EOF
+
+server {
+	listen 127.0.0.1:$1;
+	auth_gss on;
+	auth_gss_realm ${KERBEROS_REALM};
+	auth_gss_keytab /etc/krb5.http.keytab;
+	auth_gss_service_name HTTP/${TEST_HOST_FQDN};
+	auth_gss_allow_basic_fallback on;
+	recursive_error_pages on;
+	$2
+
+	location / {
+		deny all;
+		tunnel_pass 127.0.0.1:8080;
+	}
+
+	location @second {
+		auth_gss_service_name HTTP/other.${TEST_HOST_FQDN};
+		${4:-error_page 407 =401 /page;}
+	}
+
+	location = /page {
+		$3
+	}
+
+	location @page {
+		$3
+	}
+}
+EOF
+}
+
 printf "Creating nginx test site ... "
 LOCAL_HTPASSWD="$(mktemp /tmp/spnego_local.htpasswd.XXXXXX)" || die
 trap 'rm -f "${LOCAL_HTPASSWD}"' EXIT
@@ -1922,6 +1965,12 @@ $(connect_server 8089 off)
 $(connect_redirect_server 8090 "auth_gss_service_name HTTP/other.${TEST_HOST_FQDN}; error_page 407 = @third;")
 $(connect_redirect_server 8091 "auth_basic second; auth_basic_user_file ${LOCAL_HTPASSWD};")
 $(connect_server 8092 off "satisfy any; auth_basic second; auth_basic_user_file ${LOCAL_HTPASSWD};")
+$(connect_error_page_server 8093 "error_page 403 =502 /page;" "auth_gss off; return 200 page;")
+$(connect_error_page_server 8094 "error_page 403 =407 /page;" "auth_gss off; return 200 page;")
+$(connect_error_page_server 8095 "error_page 403 =401 @page;" "auth_gss off; return 200 page;")
+$(connect_error_page_server 8096 "error_page 403 /page;" "empty_gif;")
+$(connect_error_page_server 8097 "error_page 403 = @second;" "empty_gif;")
+$(connect_error_page_server 8098 "error_page 403 = @second;" "satisfy any; allow all; empty_gif;" "error_page 407 /page;")
 EOF
 then
 	die
@@ -3160,6 +3209,8 @@ if [ "${HAVE_CONNECT}" -eq 1 ]; then
 	test_connect 8088 "negotiate and another Authorization" "200 bob" \
 		--proxy-header "Authorization: Basic Y2Fyb2w6eA==" --proxy-negotiate --proxy-user :
 	test_connect 8088 "negotiate" "200 bob" --proxy-negotiate --proxy-user :
+	test_connect_header 1 "^Proxy-Authenticate: Negotiate [A-Za-z0-9+/]"
+	test_connect_header 0 "^WWW-Authenticate:"
 	test_connect 8088 "any auth" "200 bob" --proxy-anyauth --proxy-user :
 	test_connect 8089 "basic auth without fallback" 407 --proxy-basic --proxy-user "bob:${KRB_BOB_PW}"
 	test_connect 8089 "negotiate as bob in Authorization, carol in Proxy-Authorization" 407 \
@@ -3174,6 +3225,29 @@ if [ "${HAVE_CONNECT}" -eq 1 ]; then
 	test_connect 8092 "satisfy any, accepted by auth_basic" "200 localuser" \
 		--proxy-basic --proxy-user "localuser:localpw"
 	test_connect_header 0 "^Proxy-Authenticate:"
+	test_connect 8093 "negotiate, then a custom error page" 502 --proxy-negotiate --proxy-user :
+	test_connect_header 1 "^Proxy-Authenticate: Negotiate [A-Za-z0-9+/]"
+	test_connect_header 0 "^WWW-Authenticate:"
+	# After a redirect, a 407 or a 401 is the destination's answer, not the
+	# saved login's.
+	test_connect 8094 "negotiate, then a 407 error page" 407 --proxy-negotiate --proxy-user :
+	test_connect_header 0 "Authenticate: Negotiate"
+	test_connect 8095 "negotiate, then a 401 named location" 401 --proxy-negotiate --proxy-user :
+	test_connect_header 0 "Authenticate: Negotiate"
+	# The page gets a GET, so a copy of the module's bogus header in
+	# Authorization must not bring back the login from Proxy-Authorization.
+	test_connect 8096 "negotiate, then a page that reads Authorization" 401 --proxy-negotiate --proxy-user : \
+		--proxy-header "Authorization: Basic $(printf %s 'bob:bogus_auth_gss_passwd' | base64 -w0)"
+	# @second asks again with Proxy-Authenticate, then its 407 leads to a page
+	# that asks with WWW-Authenticate. The 407 challenge must not stay.
+	test_connect 8097 "negotiate, asked again, then a page" 401 --proxy-negotiate --proxy-user :
+	test_connect_header 0 "^Proxy-Authenticate:"
+	test_connect_header 1 "^WWW-Authenticate: Negotiate"
+	# The same, but the page is public and answers with @second's 407, so
+	# @second's challenge must stay.
+	test_connect 8098 "negotiate, asked again, then a public 407 page" 407 --proxy-negotiate --proxy-user :
+	test_connect_header 1 "^Proxy-Authenticate: Basic"
+	test_connect_header 0 "^WWW-Authenticate:"
 else
 	echo "curl CONNECT ... SKIPPED (nginx is older than 1.31.0)"
 fi
