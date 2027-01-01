@@ -149,3 +149,85 @@ jobs:
               exit !(hdr > 0 && spnego > hdr)
             }
           ' "$bdir/ngx_modules.c"
+
+  # CONNECT needs nginx 1.31.0, and the nginx packages above are older.
+  build-mit-connect:
+
+    runs-on: ubuntu-26.04
+
+    env:
+      NGINX_VERSION: "1.31.11"
+      HEADERS_MORE_VERSION: "0.42"
+
+    steps:
+
+      - name: Update APT package index
+        run: |
+          sudo apt-get update -qq
+
+      - name: Install helper packages
+        run: |
+          sudo apt-get install eatmydata
+
+      - name: Install main packages
+        run: |
+          sudo eatmydata apt-get install                                      \
+            nginx nginx-dev build-essential libkrb5-dev curl                  \
+            libnginx-mod-http-headers-more-filter                             \
+            slapd ldap-utils                                                  \
+            krb5-admin-server krb5-kdc krb5-kdc-ldap                          \
+            libsasl2-modules-gssapi-mit                                       \
+            php-fpm php-ldap openssl
+
+      - name: Check out repository code
+        uses: actions/checkout@v5
+
+      - name: Download nginx and headers-more
+        run: |
+          set -o pipefail
+          mkdir "${{ github.workspace }}/build"
+          cd "${{ github.workspace }}/build"
+          curl -fsSL --retry 3 "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz" | tar xz
+          curl -fsSL --retry 3 "https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v$HEADERS_MORE_VERSION.tar.gz" | tar xz
+
+      - name: Run configure script
+        run: |
+          # Ubuntu patches configure to accept --override-*, nginx's own
+          # configure rejects it.
+          . /usr/share/nginx/src/conf_flags
+          flags=()
+          for flag in "${NGX_CONF_FLAGS[@]}"; do
+            [[ "$flag" == --override-* ]] || flags+=("$flag")
+          done
+          cd "${{ github.workspace }}/build/nginx-$NGINX_VERSION"
+          ./configure                                                         \
+            --with-cc-opt="-fPIC"                                             \
+            "${flags[@]}"                                                     \
+            --add-dynamic-module="${{ github.workspace }}"                    \
+            --add-dynamic-module="${{ github.workspace }}/build/headers-more-nginx-module-$HEADERS_MORE_VERSION"
+
+      - name: Build nginx and the modules
+        run: |
+          cd "${{ github.workspace }}/build/nginx-$NGINX_VERSION"
+          make -j"$(nproc)" -f objs/Makefile binary modules
+
+      - name: Install nginx and the modules
+        run: |
+          # nginx only loads modules built for its own version, so the
+          # packaged headers-more module is replaced too.
+          cd "${{ github.workspace }}/build/nginx-$NGINX_VERSION/objs"
+          sudo systemctl stop nginx
+          sudo cp nginx /usr/sbin/nginx
+          sudo cp ngx_http_auth_spnego_module.so ngx_http_headers_more_filter_module.so /usr/lib/nginx/modules/
+          echo "load_module modules/ngx_http_auth_spnego_module.so;" | sudo tee /etc/nginx/modules-enabled/50-mod-http-auth-spnego.conf
+          nginx -v
+
+      - name: Run test script
+        run: |
+          set -o pipefail
+          sudo bash "${{ github.workspace }}/scripts/kerberos_ldap" | tee "${{ github.workspace }}/build/test.log"
+
+      - name: Check that the CONNECT tests ran
+        run: |
+          # The test script skips them if nginx is too old.
+          grep "^curl CONNECT to port" "${{ github.workspace }}/build/test.log"
